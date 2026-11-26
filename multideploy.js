@@ -1579,7 +1579,14 @@ module.exports = function (parent) {
                             self.sendNativeFile(job, currentNodeId).then(function () {
                                 node.progress = 100;
                                 node.bytesTransferred = job.fileSize;
-                                if (job.runAfter) return self.runNativeFile(job, currentNodeId);
+                                if (job.runAfter) {
+                                    node.status = 'running';
+                                    self.updateMonitorUI(job);
+                                    return self.runNativeFile(job, currentNodeId).then(function (exitCode) {
+                                        node.exitCode = exitCode;
+                                        if (exitCode !== 0) throw new Error('\u041a\u043e\u0434 \u0432\u044b\u0445\u043e\u0434\u0430: ' + exitCode);
+                                    });
+                                }
                             }).then(function () {
                                 node.status = 'completed';
                             }).catch(function (error) {
@@ -1602,7 +1609,7 @@ module.exports = function (parent) {
                             job.fileSize = job.file.size;
                             for (var nextNodeId in job.nodes) {
                                 var nextNode = job.nodes[nextNodeId];
-                                nextNode.status = 'queued'; nextNode.progress = 0; nextNode.bytesTransferred = 0; nextNode.speed = 0; nextNode.error = null;
+                                nextNode.status = 'queued'; nextNode.progress = 0; nextNode.bytesTransferred = 0; nextNode.speed = 0; nextNode.error = null; nextNode.exitCode = null;
                             }
                             setTimeout(schedule, 0);
                         } else {
@@ -1767,13 +1774,13 @@ module.exports = function (parent) {
 
             runNativeFile: function (job, nodeId) {
                 var target = this.getNativeTarget(job, job.nodes[nodeId]);
+                var token = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (x) { return x.toString(16).padStart(2, '0'); }).join('');
+                var marker = 'MULTIDEPLOY_RESULT_' + token + '_';
                 var command;
                 if (target.isWindows) {
-                    // Encode the PowerShell script as UTF-16LE so paths and arguments
-                    // survive both cmd.exe quoting and non-ASCII filenames.
-                    var script = "Start-Process -FilePath '" + target.fullPath.replace(/'/g, "''") + "'";
+                    var script = "try { $p = Start-Process -FilePath '" + target.fullPath.replace(/'/g, "''") + "'";
                     if (job.runArgs) script += " -ArgumentList '" + job.runArgs.replace(/'/g, "''") + "'";
-                    script += ' -ErrorAction Stop';
+                    script += " -Wait -PassThru -ErrorAction Stop; Write-Output ('" + marker + "' + $p.ExitCode) } catch { Write-Output '" + marker + "ERROR' }";
                     var bytes = '';
                     for (var i = 0; i < script.length; i++) {
                         var code = script.charCodeAt(i);
@@ -1782,33 +1789,41 @@ module.exports = function (parent) {
                     command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + btoa(bytes);
                 } else {
                     var quotedPath = "'" + target.fullPath.replace(/'/g, "'\\''") + "'";
-                    command = 'chmod +x ' + quotedPath + ' && ' + quotedPath + (job.runArgs ? ' ' + job.runArgs : '');
+                    command = 'chmod +x ' + quotedPath + ' && ' + quotedPath + (job.runArgs ? ' ' + job.runArgs : '') + '; md_exit=$?; printf "\\n' + marker + '%s\\n" "$md_exit"';
                 }
                 return new Promise(function (resolve, reject) {
                     var socket = meshserver.socket;
                     if (!socket || !socket.addEventListener || !socket.removeEventListener) {
-                        reject(new Error('Cannot receive confirmation that the launch command was sent'));
+                        reject(new Error('\u041d\u0435\u0442 \u043a\u0430\u043d\u0430\u043b\u0430 \u0434\u043b\u044f \u043e\u0442\u0432\u0435\u0442\u0430 \u0430\u0433\u0435\u043d\u0442\u0430'));
                         return;
                     }
-                    var responseId = 'multideploy-run-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+                    var responseId = 'multideploy-run-' + token;
                     var timer;
-                    function finish(error) {
+                    function finish(error, exitCode) {
                         clearTimeout(timer);
                         socket.removeEventListener('message', onMessage);
-                        if (error) reject(error); else resolve();
+                        if (error) reject(error); else resolve(exitCode);
                     }
                     function onMessage(event) {
                         var message;
                         try { message = JSON.parse(event.data); } catch (e) { return; }
-                        if (message.action !== 'runcommands' || message.responseid !== responseId) return;
-                        if (message.result === 'OK') finish();
-                        else finish(new Error('Launch command rejected: ' + (message.result || 'unknown error')));
+                        if (message.responseid !== responseId) return;
+                        if (message.action === 'runcommands') {
+                            if (message.result !== 'OK') finish(new Error('\u041a\u043e\u043c\u0430\u043d\u0434\u0430 \u043e\u0442\u043a\u043b\u043e\u043d\u0435\u043d\u0430: ' + (message.result || 'unknown error')));
+                            return;
+                        }
+                        if (message.action !== 'msg' || message.type !== 'runcommands') return;
+                        var result = String(message.result || '');
+                        var match = result.match(new RegExp(marker + '(-?\\d+|ERROR)(?:\\s|$)'));
+                        if (!match) finish(new Error('\u0410\u0433\u0435\u043d\u0442 \u043d\u0435 \u0432\u0435\u0440\u043d\u0443\u043b \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u0437\u0430\u043f\u0443\u0441\u043a\u0430'));
+                        else if (match[1] === 'ERROR') finish(new Error('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c \u0444\u0430\u0439\u043b \u043d\u0430 \u0443\u0434\u0430\u043b\u0451\u043d\u043d\u043e\u043c \u043a\u043e\u043c\u043f\u044c\u044e\u0442\u0435\u0440\u0435'));
+                        else finish(null, Number(match[1]));
                     }
                     socket.addEventListener('message', onMessage);
-                    timer = setTimeout(function () { finish(new Error('??? ??unknown error? ??????? ?? ???????')); }, 30000);
+                    timer = setTimeout(function () { finish(new Error('\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u043d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043d: \u0430\u0433\u0435\u043d\u0442 \u043d\u0435 \u043e\u0442\u0432\u0435\u0442\u0438\u043b \u0437\u0430 10 \u043c\u0438\u043d\u0443\u0442')); }, 600000);
                     try {
-                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, responseid: responseId });
-                    } catch (e) { finish(new Error('Failed to send launch command: ' + e.message)); }
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, reply: true, responseid: responseId });
+                    } catch (e) { finish(new Error('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u043a\u043e\u043c\u0430\u043d\u0434\u0443: ' + e.message)); }
                 });
             },
 
@@ -1951,6 +1966,9 @@ module.exports = function (parent) {
                     if (n.status === 'completed') {
                         successCount++;
                         badge = '<span class="md-badge md-badge-completed">✅ Завершено</span>';
+                    } else if (n.status === 'running') {
+                        inProgCount++;
+                        badge = '<span class="md-badge md-badge-downloading">\u23f3 \u0412\u044b\u043f\u043e\u043b\u043d\u0435\u043d\u0438\u0435</span>';
                     } else if (n.status === 'downloading') {
                         inProgCount++;
                         badge = '<span class="md-badge md-badge-downloading">🚀 Загрузка (' + (n.progress || 0) + '%)</span>';

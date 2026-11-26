@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.8] - 2026-11-26
+### Changed
+- Show plugin version and wait for the agent to report the launched process exit code.
+
 ## [2.1.7] - 2026-11-26
 ### Fixed
 - Send the correct command type when launching transferred files on Windows.
