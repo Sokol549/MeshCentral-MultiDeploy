@@ -1,6 +1,6 @@
 {
   "name": "meshcentral-multideploy",
-  "version": "1.0.0",
+  "version": "2.1.7",
   "description": "MeshCentral plugin for multi-device file deployment with real-time transfer tracking",
   "main": "multideploy.js",
   "keywords": [

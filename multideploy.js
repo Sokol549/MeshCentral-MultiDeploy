@@ -1577,10 +1577,11 @@ module.exports = function (parent) {
                             node.status = 'downloading';
                             job.activeTransfers++;
                             self.sendNativeFile(job, currentNodeId).then(function () {
-                                node.status = 'completed';
                                 node.progress = 100;
                                 node.bytesTransferred = job.fileSize;
-                                if (job.runAfter) self.runNativeFile(job, currentNodeId);
+                                if (job.runAfter) return self.runNativeFile(job, currentNodeId);
+                            }).then(function () {
+                                node.status = 'completed';
                             }).catch(function (error) {
                                 node.status = 'failed';
                                 node.error = error.message || String(error);
@@ -1766,8 +1767,49 @@ module.exports = function (parent) {
 
             runNativeFile: function (job, nodeId) {
                 var target = this.getNativeTarget(job, job.nodes[nodeId]);
-                var command = target.isWindows ? "powershell -NoProfile -NonInteractive -Command \"Start-Process -FilePath '" + target.fullPath.replace(/'/g, "''") + "' -ArgumentList '" + (job.runArgs || '').replace(/'/g, "''") + "'\"" : "chmod +x '" + target.fullPath.replace(/'/g, "'\\''") + "'; '" + target.fullPath.replace(/'/g, "'\\''") + "' " + (job.runArgs || '');
-                try { meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: 3, runAsUser: 0, cmds: command }); } catch (e) {}
+                var command;
+                if (target.isWindows) {
+                    // Encode the PowerShell script as UTF-16LE so paths and arguments
+                    // survive both cmd.exe quoting and non-ASCII filenames.
+                    var script = "Start-Process -FilePath '" + target.fullPath.replace(/'/g, "''") + "'";
+                    if (job.runArgs) script += " -ArgumentList '" + job.runArgs.replace(/'/g, "''") + "'";
+                    script += ' -ErrorAction Stop';
+                    var bytes = '';
+                    for (var i = 0; i < script.length; i++) {
+                        var code = script.charCodeAt(i);
+                        bytes += String.fromCharCode(code & 255, code >>> 8);
+                    }
+                    command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + btoa(bytes);
+                } else {
+                    var quotedPath = "'" + target.fullPath.replace(/'/g, "'\\''") + "'";
+                    command = 'chmod +x ' + quotedPath + ' && ' + quotedPath + (job.runArgs ? ' ' + job.runArgs : '');
+                }
+                return new Promise(function (resolve, reject) {
+                    var socket = meshserver.socket;
+                    if (!socket || !socket.addEventListener || !socket.removeEventListener) {
+                        reject(new Error('Cannot receive confirmation that the launch command was sent'));
+                        return;
+                    }
+                    var responseId = 'multideploy-run-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+                    var timer;
+                    function finish(error) {
+                        clearTimeout(timer);
+                        socket.removeEventListener('message', onMessage);
+                        if (error) reject(error); else resolve();
+                    }
+                    function onMessage(event) {
+                        var message;
+                        try { message = JSON.parse(event.data); } catch (e) { return; }
+                        if (message.action !== 'runcommands' || message.responseid !== responseId) return;
+                        if (message.result === 'OK') finish();
+                        else finish(new Error('Launch command rejected: ' + (message.result || 'unknown error')));
+                    }
+                    socket.addEventListener('message', onMessage);
+                    timer = setTimeout(function () { finish(new Error('??? ??unknown error? ??????? ?? ???????')); }, 30000);
+                    try {
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, responseid: responseId });
+                    } catch (e) { finish(new Error('Failed to send launch command: ' + e.message)); }
+                });
             },
 
             renderMonitorTab: function () {

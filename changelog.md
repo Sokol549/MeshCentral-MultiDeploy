@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.7] - 2026-11-26
+### Fixed
+- Send the correct command type when launching transferred files on Windows.
+- Preserve Unicode paths and omit empty arguments when starting Windows programs.
+- Report command dispatch errors instead of marking transfers successful immediately.
+
 ## [1.0.0] - 2026-10-28
 ### Added
 - Первоначальный релиз плагина **Multi-Device File Deployer** (`multideploy`) для MeshCentral.
