@@ -1,0 +1,239 @@
+/**
+ * Automated Test Suite for MeshCentral MultiDeploy AI Agent Engine
+ * Covers:
+ * 1. Module instantiation and settings storage
+ * 2. Settings API (GET/POST)
+ * 3. MeshCentral Tagging API with DB and Event dispatch
+ * 4. AI Chat proxy with real OpenAI-compatible endpoint (https://ai.starimg.ru/v1)
+ * 5. Telemetry evaluation & probe output parsing
+ * 6. Edge cases and error handling
+ */
+
+const assert = require('assert');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+
+const multideployFactory = require('../multideploy.js');
+
+// Mock MeshCentral environment
+const testDataDir = path.join(__dirname, 'test-mesh-data');
+if (!fs.existsSync(testDataDir)) fs.mkdirSync(testDataDir, { recursive: true });
+
+const testNodesDb = {
+    'node//pharmacy_01': {
+        _id: 'node//pharmacy_01',
+        name: 'Аптека №1 (Касса 1)',
+        meshid: 'mesh//pharmacies_group',
+        os: 'Windows 10 Pro',
+        tags: ['windows', 'retail']
+    },
+    'node//pharmacy_02': {
+        _id: 'node//pharmacy_02',
+        name: 'Аптека №2 (Касса 2)',
+        meshid: 'mesh//pharmacies_group',
+        os: 'Windows 11',
+        tags: []
+    }
+};
+
+let dispatchedEvents = [];
+
+const mockMeshServer = {
+    datapath: testDataDir,
+    db: {
+        Get: function (id, cb) {
+            if (testNodesDb[id]) {
+                cb(null, [testNodesDb[id]]);
+            } else {
+                cb(null, []);
+            }
+        },
+        Set: function (node, cb) {
+            testNodesDb[node._id] = node;
+            if (cb) cb(null);
+        }
+    },
+    DispatchEvent: function (targets, evt) {
+        dispatchedEvents.push({ targets: targets, evt: evt });
+    },
+    webserver: {
+        wsagents: {}
+    }
+};
+
+const plugin = multideployFactory({ meshServer: mockMeshServer });
+
+// Mock Express app to capture registered routes
+const routes = { get: {}, post: {} };
+const mockApp = {
+    get: function (route, handler) { routes.get[route] = handler; },
+    post: function (route, handler) { routes.post[route] = handler; }
+};
+
+plugin.hook_setupHttpHandlers({ app: mockApp });
+
+// Helper to simulate HTTP requests to Express handlers
+function simulateRequest(method, routePath, bodyObj, queryObj) {
+    return new Promise((resolve) => {
+        const handler = method === 'GET' ? routes.get[routePath] : routes.post[routePath];
+        if (!handler) {
+            return resolve({ statusCode: 404, body: { error: 'Route not found: ' + routePath } });
+        }
+
+        const rawBody = bodyObj ? JSON.stringify(bodyObj) : '';
+        const req = {
+            headers: { 'content-type': 'application/json' },
+            params: {},
+            query: queryObj || {},
+            on: function (event, cb) {
+                if (event === 'data' && rawBody) cb(Buffer.from(rawBody));
+                if (event === 'end') cb();
+            }
+        };
+
+        let responseStatusCode = 200;
+        let responseBody = null;
+
+        const res = {
+            status: function (code) {
+                responseStatusCode = code;
+                return res;
+            },
+            json: function (data) {
+                responseBody = data;
+                resolve({ statusCode: responseStatusCode, body: responseBody });
+            },
+            send: function (data) {
+                responseBody = data;
+                resolve({ statusCode: responseStatusCode, body: responseBody });
+            }
+        };
+
+        handler(req, res);
+    });
+}
+
+async function runTests() {
+    console.log('--- Starting MultiDeploy AI Agent Tests ---');
+
+    // 1. Check routes registration
+    console.log('\n[Test 1] Verifying HTTP routes registration...');
+    assert.strictEqual(typeof routes.get['/plugin/multideploy/api/settings'], 'function', 'Settings GET route missing');
+    assert.strictEqual(typeof routes.post['/plugin/multideploy/api/settings'], 'function', 'Settings POST route missing');
+    assert.strictEqual(typeof routes.post['/plugin/multideploy/api/ai-chat'], 'function', 'AI Chat route missing');
+    assert.strictEqual(typeof routes.post['/plugin/multideploy/api/ai-test'], 'function', 'AI Test route missing');
+    assert.strictEqual(typeof routes.post['/plugin/multideploy/api/add-tag'], 'function', 'Add Tag route missing');
+    console.log('✅ All 5 AI Agent routes registered successfully');
+
+    // 2. Settings GET/POST test
+    console.log('\n[Test 2] Testing Settings API...');
+    const getRes = await simulateRequest('GET', '/plugin/multideploy/api/settings');
+    assert.strictEqual(getRes.statusCode, 200);
+    assert.strictEqual(getRes.body.ok, true);
+    assert.strictEqual(getRes.body.settings.aiModel, 'gpt-6.2-sol');
+    assert.strictEqual(getRes.body.settings.aiBaseUrl, 'https://ai.starimg.ru/v1');
+
+    const updateRes = await simulateRequest('POST', '/plugin/multideploy/api/settings', {
+        aiMaxRetries: 3,
+        aiVerificationTimeout: 120
+    });
+    assert.strictEqual(updateRes.statusCode, 200);
+    assert.strictEqual(updateRes.body.settings.aiMaxRetries, 3);
+    assert.strictEqual(updateRes.body.settings.aiVerificationTimeout, 120);
+    console.log('✅ Settings GET and POST working as expected');
+
+    // 3. MeshCentral Tagging API test
+    console.log('\n[Test 3] Testing MeshCentral Tagging API (/api/add-tag)...');
+    dispatchedEvents = [];
+    const tagRes1 = await simulateRequest('POST', '/plugin/multideploy/api/add-tag', {
+        nodeId: 'node//pharmacy_01',
+        tag: '1C_v2.5_ok'
+    });
+    assert.strictEqual(tagRes1.statusCode, 200);
+    assert.strictEqual(tagRes1.body.ok, true);
+    assert(tagRes1.body.tags.includes('1C_v2.5_ok'), 'Tag not present in node tags');
+    assert.strictEqual(testNodesDb['node//pharmacy_01'].tags.includes('1C_v2.5_ok'), true);
+    assert.strictEqual(dispatchedEvents.length, 1, 'DispatchEvent was not fired');
+    assert.strictEqual(dispatchedEvents[0].evt.action, 'changenode');
+    console.log('✅ Tagging saved to DB and DispatchEvent emitted');
+
+    // Idempotency: adding same tag again shouldn't duplicate
+    const tagRes2 = await simulateRequest('POST', '/plugin/multideploy/api/add-tag', {
+        nodeId: 'node//pharmacy_01',
+        tag: '1C_v2.5_ok'
+    });
+    assert.strictEqual(tagRes2.body.tags.filter(t => t === '1C_v2.5_ok').length, 1, 'Duplicate tag inserted');
+    console.log('✅ Tag idempotency verified (no duplicates)');
+
+    // Edge cases for tag API
+    const tagBad1 = await simulateRequest('POST', '/plugin/multideploy/api/add-tag', { nodeId: '', tag: 'test' });
+    assert.strictEqual(tagBad1.statusCode, 400);
+    const tagBad2 = await simulateRequest('POST', '/plugin/multideploy/api/add-tag', { nodeId: 'node//unknown', tag: 'test' });
+    assert.strictEqual(tagBad2.body.ok, false);
+    console.log('✅ Tag API edge cases handled correctly');
+
+    // 4. Real AI Connection test (/api/ai-test)
+    if (process.env.MULTIDEPLOY_AI_API_KEY) {
+        console.log('\n[Test 4] Testing real AI Connection to ai.starimg.ru (/api/ai-test)...');
+        const aiTestRes = await simulateRequest('POST', '/plugin/multideploy/api/ai-test', {});
+        assert.strictEqual(aiTestRes.body.ok, true, 'AI test connection failed: ' + (aiTestRes.body.error || ''));
+        assert(aiTestRes.body.latencyMs > 0, 'Invalid latency');
+        console.log('✅ AI Connection successful: model=' + aiTestRes.body.model + ', latency=' + aiTestRes.body.latencyMs + 'ms, reply="' + aiTestRes.body.reply + '"');
+
+        // 5. Real AI Evaluation of Installation Probe (/api/ai-chat)
+        console.log('\n[Test 5] Testing AI Evaluation of installation probe (/api/ai-chat)...');
+        const aiChatRes = await simulateRequest('POST', '/plugin/multideploy/api/ai-chat', {
+            messages: [
+                {
+                    role: 'system',
+                    content: 'Ты — ИИ-инженер MeshCentral. Проанализируй данные телеметрии установки ПО на удаленный компьютер и определи результат. Отвечай строго в формате JSON: {"installed": true/false, "confidence": 0-100, "summary": "краткое резюме на русском", "retry_needed": true/false}'
+                },
+                {
+                    role: 'user',
+                    content: JSON.stringify({
+                        targetNode: 'Аптека №12 (Касса)',
+                        fileName: '1C_Enterprise_8.3.25.msi',
+                        exitCode: 0,
+                        attempt: 1,
+                        telemetry: {
+                            fileExists: true,
+                            fileSize: 45829120,
+                            installed: [{ name: '1C:Предприятие 8.3 (8.3.25)', version: '8.3.25' }],
+                            installerProcs: [],
+                            recentEvents: [{ id: 11707, message: 'Установка успешно завершена.' }]
+                        }
+                    })
+                }
+            ]
+        });
+
+        assert.strictEqual(aiChatRes.statusCode, 200);
+        assert.strictEqual(aiChatRes.body.ok, true);
+        assert(aiChatRes.body.data && aiChatRes.body.data.choices && aiChatRes.body.data.choices[0]);
+        const rawContent = aiChatRes.body.data.choices[0].message.content.trim();
+        const cleanContent = rawContent.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+        const verdict = JSON.parse(cleanContent);
+        assert.strictEqual(verdict.installed, true, 'AI should confirm installation');
+        assert(verdict.confidence >= 80, 'AI confidence should be high');
+        assert(typeof verdict.summary === 'string' && verdict.summary.length > 5, 'Summary should be provided');
+        console.log('✅ AI Analysis verdict received: installed=' + verdict.installed + ', confidence=' + verdict.confidence + '%, summary="' + verdict.summary + '"');
+    } else {
+        console.log('\n[Test 4-5] MULTIDEPLOY_AI_API_KEY not set: verifying graceful auth failure...');
+        const aiTestRes = await simulateRequest('POST', '/plugin/multideploy/api/ai-test', {});
+        assert.strictEqual(aiTestRes.body.ok, false);
+        console.log('✅ Graceful error returned without API key: ' + aiTestRes.body.error);
+    }
+
+    // Clean up test data dir
+    try {
+        fs.rmSync(testDataDir, { recursive: true, force: true });
+    } catch (e) {}
+
+    console.log('\n🎉 ALL TESTS PASSED SUCCESSFULLY! 🎉');
+}
+
+runTests().catch(err => {
+    console.error('\n❌ TEST FAILED:', err);
+    process.exit(1);
+});

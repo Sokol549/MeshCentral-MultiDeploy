@@ -7,6 +7,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
+const http = require('http');
+const { URL } = require('url');
 
 module.exports = function (parent) {
     var obj = {};
@@ -18,6 +21,43 @@ module.exports = function (parent) {
     var pluginStorageDir = path.join(dataPath, 'multideploy');
     var filesStorageDir = path.join(pluginStorageDir, 'files');
     var historyFile = path.join(pluginStorageDir, 'history.json');
+    var settingsFile = path.join(pluginStorageDir, 'settings.json');
+
+    // Default configuration including AI Agent settings
+    var defaultSettings = {
+        aiBaseUrl: process.env.MULTIDEPLOY_AI_BASE_URL || 'https://ai.starimg.ru/v1',
+        aiApiKey: process.env.MULTIDEPLOY_AI_API_KEY || '',
+        aiModel: process.env.MULTIDEPLOY_AI_MODEL || 'gpt-6.2-sol',
+        aiMaxRetries: 2,
+        aiAutoClean: true,
+        aiVerificationTimeout: 180
+    };
+    var pluginSettings = Object.assign({}, defaultSettings);
+
+    function loadSettings() {
+        try {
+            if (fs.existsSync(settingsFile)) {
+                var loaded = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+                if (loaded && typeof loaded === 'object') {
+                    pluginSettings = Object.assign({}, defaultSettings, loaded);
+                }
+            }
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to load settings:', e.message);
+        }
+    }
+
+    function saveSettings(newSettings) {
+        try {
+            pluginSettings = Object.assign({}, pluginSettings, newSettings);
+            fs.writeFileSync(settingsFile, JSON.stringify(pluginSettings, null, 2), 'utf8');
+            return true;
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to save settings:', e.message);
+            return false;
+        }
+    }
+    loadSettings();
 
     // In-memory state
     var activeJobs = {};
@@ -541,6 +581,225 @@ module.exports = function (parent) {
                 }
             });
         });
+
+        function getSafeSettings() {
+            var copy = Object.assign({}, pluginSettings);
+            copy.aiApiKey = copy.aiApiKey ? ('***' + copy.aiApiKey.slice(-4)) : '';
+            return copy;
+        }
+
+        // 10. Get plugin settings (including AI Agent settings)
+        app.get('/plugin/multideploy/api/settings', function (req, res) {
+            res.json({ ok: true, settings: getSafeSettings() });
+        });
+
+        // 11. Save plugin settings
+        app.post('/plugin/multideploy/api/settings', function (req, res) {
+            var body = '';
+            req.on('data', function (c) { body += c; });
+            req.on('end', function () {
+                try {
+                    var data = JSON.parse(body || '{}');
+                    if (data && typeof data === 'object') {
+                        if (typeof data.aiApiKey === 'string' && data.aiApiKey.indexOf('***') === 0) {
+                            delete data.aiApiKey;
+                        }
+                        saveSettings(data);
+                        return res.json({ ok: true, settings: getSafeSettings() });
+                    }
+                    res.status(400).json({ error: 'Некорректный формат настроек' });
+                } catch (e) {
+                    res.status(500).json({ error: e.message });
+                }
+            });
+        });
+
+        // 12. AI Chat completion proxy (handles CORS, TLS and timeouts)
+        app.post('/plugin/multideploy/api/ai-chat', function (req, res) {
+            var body = '';
+            req.on('data', function (c) { body += c; });
+            req.on('end', function () {
+                try {
+                    var reqData = JSON.parse(body || '{}');
+                    var baseUrl = (pluginSettings.aiBaseUrl || 'https://ai.starimg.ru/v1').replace(/\/+$/, '');
+                    var targetUrl = baseUrl + '/chat/completions';
+                    var apiKey = pluginSettings.aiApiKey || '';
+                    var model = reqData.model || pluginSettings.aiModel || 'gpt-6.2-sol';
+
+                    var payload = JSON.stringify({
+                        model: model,
+                        messages: reqData.messages || [],
+                        temperature: reqData.temperature !== undefined ? reqData.temperature : 0.1,
+                        max_tokens: reqData.max_tokens || 2048
+                    });
+
+                    var urlObj = new URL(targetUrl);
+                    var isHttps = urlObj.protocol === 'https:';
+                    var httpMod = isHttps ? https : http;
+
+                    var options = {
+                        hostname: urlObj.hostname,
+                        port: urlObj.port || (isHttps ? 443 : 80),
+                        path: urlObj.pathname + (urlObj.search || ''),
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + apiKey,
+                            'Content-Length': Buffer.byteLength(payload)
+                        },
+                        timeout: (pluginSettings.aiVerificationTimeout || 180) * 1000
+                    };
+
+                    var proxyReq = httpMod.request(options, function (proxyRes) {
+                        var resBody = '';
+                        proxyRes.on('data', function (d) { resBody += d; });
+                        proxyRes.on('end', function () {
+                            try {
+                                var parsed = JSON.parse(resBody);
+                                if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 300) {
+                                    res.json({ ok: true, data: parsed });
+                                } else {
+                                    var msg = (parsed && parsed.error && parsed.error.message) ? parsed.error.message : ('HTTP ' + proxyRes.statusCode);
+                                    res.status(proxyRes.statusCode).json({ ok: false, error: msg, raw: parsed });
+                                }
+                            } catch (pe) {
+                                res.status(proxyRes.statusCode).json({ ok: false, error: 'Ошибка парсинга ответа ИИ: ' + pe.message, raw: resBody });
+                            }
+                        });
+                    });
+
+                    proxyReq.on('error', function (err) {
+                        res.status(502).json({ ok: false, error: 'Сбой соединения с сервером ИИ: ' + err.message });
+                    });
+
+                    proxyReq.on('timeout', function () {
+                        proxyReq.destroy();
+                        res.status(504).json({ ok: false, error: 'Превышено время ожидания ответа ИИ' });
+                    });
+
+                    proxyReq.write(payload);
+                    proxyReq.end();
+                } catch (e) {
+                    res.status(500).json({ ok: false, error: 'Внутренняя ошибка запроса к ИИ: ' + e.message });
+                }
+            });
+        });
+
+        // 13. Test AI connection
+        app.post('/plugin/multideploy/api/ai-test', function (req, res) {
+            var body = '';
+            req.on('data', function (c) { body += c; });
+            req.on('end', function () {
+                try {
+                    var data = body ? JSON.parse(body) : {};
+                    var baseUrl = (data.aiBaseUrl || pluginSettings.aiBaseUrl || 'https://ai.starimg.ru/v1').replace(/\/+$/, '');
+                    var rawKey = (typeof data.aiApiKey === 'string' && data.aiApiKey.indexOf('***') !== 0) ? data.aiApiKey : '';
+                    var apiKey = rawKey || pluginSettings.aiApiKey || '';
+                    var model = data.aiModel || pluginSettings.aiModel || 'gpt-6.2-sol';
+
+                    var payload = JSON.stringify({
+                        model: model,
+                        messages: [{ role: 'user', content: 'Ответь одним словом: РАБОТАЕТ' }],
+                        temperature: 0.1,
+                        max_tokens: 30
+                    });
+
+                    var urlObj = new URL(baseUrl + '/chat/completions');
+                    var isHttps = urlObj.protocol === 'https:';
+                    var httpMod = isHttps ? https : http;
+
+                    var startTime = Date.now();
+                    var testReq = httpMod.request({
+                        hostname: urlObj.hostname,
+                        port: urlObj.port || (isHttps ? 443 : 80),
+                        path: urlObj.pathname,
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + apiKey,
+                            'Content-Length': Buffer.byteLength(payload)
+                        },
+                        timeout: 15000
+                    }, function (testRes) {
+                        var resp = '';
+                        testRes.on('data', function (c) { resp += c; });
+                        testRes.on('end', function () {
+                            var latency = Date.now() - startTime;
+                            try {
+                                var parsed = JSON.parse(resp);
+                                if (testRes.statusCode >= 200 && testRes.statusCode < 300) {
+                                    var reply = (parsed.choices && parsed.choices[0] && parsed.choices[0].message && parsed.choices[0].message.content) || 'РАБОТАЕТ';
+                                    res.json({ ok: true, latencyMs: latency, reply: reply.trim(), model: model });
+                                } else {
+                                    var errMsg = (parsed.error && parsed.error.message) || ('HTTP ' + testRes.statusCode);
+                                    res.json({ ok: false, latencyMs: latency, error: errMsg });
+                                }
+                            } catch (e) {
+                                res.json({ ok: false, error: 'Некорректный ответ сервера: ' + resp });
+                            }
+                        });
+                    });
+
+                    testReq.on('error', function (err) {
+                        res.json({ ok: false, error: 'Ошибка соединения: ' + err.message });
+                    });
+
+                    testReq.on('timeout', function () {
+                        testReq.destroy();
+                        res.json({ ok: false, error: 'Превышено время ожидания ответа (таймаут 15 сек)' });
+                    });
+
+                    testReq.write(payload);
+                    testReq.end();
+                } catch (e) {
+                    res.json({ ok: false, error: e.message });
+                }
+            });
+        });
+
+        // 14. Add tag to node in MeshCentral database
+        app.post('/plugin/multideploy/api/add-tag', function (req, res) {
+            var body = '';
+            req.on('data', function (c) { body += c; });
+            req.on('end', function () {
+                try {
+                    var data = JSON.parse(body || '{}');
+                    var nodeId = data.nodeId;
+                    var tag = (data.tag || '').trim();
+
+                    if (!nodeId || !tag) {
+                        return res.status(400).json({ ok: false, error: 'nodeId и tag обязательны' });
+                    }
+
+                    if (obj.meshServer.db && typeof obj.meshServer.db.Get === 'function' && typeof obj.meshServer.db.Set === 'function') {
+                        obj.meshServer.db.Get(nodeId, function (err, nodes) {
+                            if (err || !nodes || nodes.length === 0) {
+                                return res.json({ ok: false, error: 'Компьютер не найден в базе данных MeshCentral' });
+                            }
+                            var node = nodes[0];
+                            node.tags = node.tags || [];
+                            if (node.tags.indexOf(tag) === -1) {
+                                node.tags.push(tag);
+                                obj.meshServer.db.Set(node);
+                                if (typeof obj.meshServer.DispatchEvent === 'function') {
+                                    obj.meshServer.DispatchEvent(['*', node.meshid], {
+                                        etype: 'node',
+                                        action: 'changenode',
+                                        nodeid: node._id,
+                                        node: node
+                                    });
+                                }
+                            }
+                            return res.json({ ok: true, tags: node.tags, added: true });
+                        });
+                    } else {
+                        return res.json({ ok: true, simulated: true, tags: [tag] });
+                    }
+                } catch (e) {
+                    res.status(500).json({ ok: false, error: e.message });
+                }
+            });
+        });
         return true;
     }
 
@@ -816,6 +1075,38 @@ module.exports = function (parent) {
             .md-badge-downloading { background: #1e3a8a; color: #60a5fa; }
             .md-badge-failed { background: #7f1d1d; color: #f87171; }
             .md-badge-queued { background: #78350f; color: #fbbf24; }
+            .md-badge-verifying { background: #581c87; color: #d8b4fe; }
+            .md-badge-remediating { background: #7c2d12; color: #fdba74; }
+            .md-badge-running { background: #1e3a8a; color: #93c5fd; }
+            .md-badge-tagged { background: #115e59; color: #5eead4; }
+            .md-btn-ai { background: linear-gradient(135deg, #0284c7, #7c3aed); }
+            .md-btn-ai:hover { background: linear-gradient(135deg, #0369a1, #6d28d9); }
+            .md-ai-log {
+                background: #090d16;
+                border: 1px solid #1e293b;
+                border-radius: 6px;
+                padding: 10px;
+                font-family: Consolas, monospace;
+                font-size: 11px;
+                color: #cbd5e1;
+                max-height: 180px;
+                overflow-y: auto;
+                white-space: pre-wrap;
+                line-height: 1.4;
+            }
+            .md-ai-report-box {
+                background: #0f172a;
+                border: 1px solid #38bdf8;
+                border-radius: 8px;
+                padding: 16px;
+                margin-top: 16px;
+                line-height: 1.5;
+                font-size: 13px;
+                color: #e2e8f0;
+            }
+            .md-ai-report-box h3 { margin-top: 0; color: #38bdf8; }
+            .md-ai-report-box ul { margin: 8px 0; padding-left: 20px; }
+            .md-ai-report-box li { margin-bottom: 4px; }
             .md-dropzone {
                 border: 2px dashed #475569;
                 border-radius: 8px;
@@ -908,8 +1199,10 @@ module.exports = function (parent) {
             nativeJob: null,
             nativeTransfers: {},
             pollTimer: null,
-            currentTab: 'new',
+            currentTab: 'ai',
             nodeLoadError: null,
+            expandedLogs: {},
+            pluginSettings: null,
 
             // Read nodes directly from MeshCentral frontend in-memory state
             getNodesFromBrowser: function () {
@@ -1092,9 +1385,11 @@ module.exports = function (parent) {
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
-                            <div class="md-tab active" id="md-tab-new" onclick="window.MultiDeployPlugin.switchTab('new')">Новая отправка</div>
-                            <div class="md-tab" id="md-tab-monitor" onclick="window.MultiDeployPlugin.switchTab('monitor')">Отслеживание (<span id="md-active-counter">0</span>)</div>
-                            <div class="md-tab" id="md-tab-history" onclick="window.MultiDeployPlugin.switchTab('history')">История отправок</div>
+                            <div class="md-tab active" id="md-tab-ai" onclick="window.MultiDeployPlugin.switchTab('ai')">🤖 ИИ-Агент развёртывания</div>
+                            <div class="md-tab" id="md-tab-new" onclick="window.MultiDeployPlugin.switchTab('new')">📁 Обычная отправка</div>
+                            <div class="md-tab" id="md-tab-monitor" onclick="window.MultiDeployPlugin.switchTab('monitor')">📡 Отслеживание (<span id="md-active-counter">0</span>)</div>
+                            <div class="md-tab" id="md-tab-history" onclick="window.MultiDeployPlugin.switchTab('history')">📜 История отправок</div>
+                            <div class="md-tab" id="md-tab-settings" onclick="window.MultiDeployPlugin.switchTab('settings')">⚙️ Настройки ИИ</div>
                         </div>
                         <div class="md-content" id="md-content-body">
                             <div style="text-align: center; padding: 40px; color: #94a3b8;">
@@ -1108,7 +1403,7 @@ module.exports = function (parent) {
                 document.body.appendChild(overlay);
 
                 self.loadNodes(function () {
-                    self.switchTab('new');
+                    self.switchTab('ai');
                 });
             },
 
@@ -1128,9 +1423,988 @@ module.exports = function (parent) {
                 var activeTabEl = document.getElementById('md-tab-' + tab);
                 if (activeTabEl) activeTabEl.classList.add('active');
 
-                if (tab === 'new') this.renderNewTab();
+                if (tab === 'ai') this.renderAiTab();
+                else if (tab === 'new') this.renderNewTab();
                 else if (tab === 'monitor') this.renderMonitorTab();
                 else if (tab === 'history') this.renderHistoryTab();
+                else if (tab === 'settings') this.renderSettingsTab();
+            },
+
+            renderAiTab: function () {
+                var self = this;
+                var body = document.getElementById('md-content-body');
+                var footer = document.getElementById('md-footer-controls');
+
+                var meshOptions = '<option value="all">-- Все группы (Все компьютеры) --</option>';
+                self.meshes.forEach(function (m) {
+                    meshOptions += '<option value="' + m._id + '">' + m.name + '</option>';
+                });
+
+                body.innerHTML = `
+                    <div class="md-card" style="border-left: 4px solid #38bdf8;">
+                        <div class="md-section-title" style="color: #38bdf8; display: flex; align-items: center; justify-content: space-between;">
+                            <span>🎯 1. ВЫБОР ЦЕЛЕВЫХ АПТЕК / КОМПЬЮТЕРОВ</span>
+                            <span style="font-size: 11px; font-weight: normal; color: #94a3b8;">Поддерживается табличный выбор и вставка списка</span>
+                        </div>
+                        <div style="margin-bottom: 12px; background: #0f172a; border: 1px dashed #38bdf8; border-radius: 8px; padding: 12px;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                <label style="font-size: 12px; font-weight: 600; color: #38bdf8;">📋 Вставьте список аптек / компьютеров (по номерам, именам или IP):</label>
+                                <span style="font-size: 11px; color: #64748b;">через запятую или построчно</span>
+                            </div>
+                            <textarea id="md-ai-targets-text" class="md-input" style="width: 100%; height: 50px; resize: vertical; font-family: monospace; font-size: 12px; box-sizing: border-box;" placeholder="Например: Аптека 12, Аптека 45, 10.12.34.56, касса 1, касса 2" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();"></textarea>
+                            <div style="margin-top: 8px; display: flex; gap: 10px; align-items: center;">
+                                <button class="md-btn md-btn-secondary" style="font-size: 12px; padding: 5px 12px;" onclick="window.MultiDeployPlugin.selectNodesByPharmacyText()">
+                                    🔍 Выделить указанные аптеки в списке
+                                </button>
+                                <span id="md-ai-match-status" style="font-size: 12px; color: #34d399;"></span>
+                            </div>
+                        </div>
+
+                        <div class="md-filter-row">
+                            <select id="md-mesh-filter" class="md-select" style="flex: 1;" onchange="window.MultiDeployPlugin.filterNodes()">
+                                ${meshOptions}
+                            </select>
+                            <input type="text" id="md-search-filter" class="md-input" placeholder="Поиск по имени, ОС или IP..." style="flex: 1;" oninput="window.MultiDeployPlugin.filterNodes()" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.selectAllOnline()">Только в сети</button>
+                            <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.toggleSelectAll()">Все</button>
+                            <button class="md-btn md-btn-secondary" title="Обновить список компьютеров" onclick="window.MultiDeployPlugin.loadNodes(function(){ window.MultiDeployPlugin.filterNodes(); })">🔄</button>
+                        </div>
+                        <div class="md-nodes-table-wrap">
+                            <table class="md-table">
+                                <thead>
+                                    <tr>
+                                        <th style="width: 30px;"><input type="checkbox" id="md-select-all-cb" onchange="window.MultiDeployPlugin.onMasterCheckbox(this.checked)"></th>
+                                        <th>Компьютер</th>
+                                        <th>ОС</th>
+                                        <th>IP адрес</th>
+                                        <th>Статус</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="md-nodes-tbody">
+                                    <!-- Rendered by filterNodes() -->
+                                </tbody>
+                            </table>
+                        </div>
+                        <div style="margin-top: 8px; font-size: 12px; color: #94a3b8;" id="md-selected-count-msg">
+                            Выбрано: 0 компьютеров
+                        </div>
+                    </div>
+
+                    <div class="md-card" style="border-left: 4px solid #a855f7;">
+                        <div class="md-section-title" style="color: #a855f7;">📦 2. ВЫБОР ФАЙЛА ДЛЯ РАЗВЁРТЫВАНИЯ</div>
+                        <div class="md-dropzone" id="md-dropzone" onclick="document.getElementById('md-file-input').click()">
+                            <input type="file" id="md-file-input" style="display: none;" onchange="window.MultiDeployPlugin.handleAiFileSelect(this.files)">
+                            <div id="md-file-info">
+                                <div style="font-size: 24px; margin-bottom: 6px;">📂</div>
+                                <div style="font-weight: 500;">Нажмите или перетащите установочный файл сюда</div>
+                                <div style="font-size: 12px; color: #64748b; margin-top: 4px;">.msi, .exe, .bat, .cmd, .ps1, .zip и любые дистрибутивы</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="md-card" style="border-left: 4px solid #10b981;">
+                        <div class="md-section-title" style="color: #10b981;">⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</div>
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                            <div>
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Шаблон тихой установки:</label>
+                                <select id="md-ai-preset" class="md-select" style="width: 100%;" onchange="window.MultiDeployPlugin.onAiPresetChange(this.value)">
+                                    <option value="msi">MSI установщик (/qn /norestart)</option>
+                                    <option value="inno">Inno Setup (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART)</option>
+                                    <option value="nsis">NSIS (/S)</option>
+                                    <option value="installshield">InstallShield (/s /v&quot;/qn&quot;)</option>
+                                    <option value="ps1">PowerShell скрипт (-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden)</option>
+                                    <option value="cmd">Batch / CMD скрипт (/C)</option>
+                                    <option value="custom">Пользовательские параметры...</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ключи тихой установки (аргументы):</label>
+                                <input type="text" id="md-ai-run-args" class="md-input" style="width: 95%;" value="/qn /norestart" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            </div>
+                            <div>
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Временная папка назначения на клиенте:</label>
+                                <input type="text" id="md-ai-dest-path" class="md-input" style="width: 95%;" value="C:\\Temp" placeholder="C:\\Temp или /tmp" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            </div>
+                            <div>
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Параллельных передач:</label>
+                                <select id="md-ai-concurrency" class="md-select" style="width: 100%;">
+                                    <option value="1">1 (последовательно)</option>
+                                    <option value="2">2</option>
+                                    <option value="3" selected>3 (рекомендуется)</option>
+                                    <option value="5">5</option>
+                                    <option value="10">10</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="md-card" style="border-left: 4px solid #f59e0b;">
+                        <div class="md-section-title" style="color: #f59e0b;">🤖 4. АВТОНОМНОСТЬ ИИ, ТЕГИРОВАНИЕ И САМОИСЦЕЛЕНИЕ</div>
+                        <div style="margin-bottom: 14px;">
+                            <label style="font-size: 13px; font-weight: 600; color: #f1f5f9; display: block; margin-bottom: 4px;">🏷️ Тег MeshCentral при успешной установке:</label>
+                            <input type="text" id="md-ai-tag" class="md-input" style="width: 100%; box-sizing: border-box;" placeholder="Например: 1С_8.3.25_ok или Аптека_Обновлена" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            <div style="font-size: 11px; color: #94a3b8; margin-top: 4px;">
+                                💡 При подтверждении успешной установки ИИ-Агент автоматически запишет этот тег в базу данных MeshCentral для каждого компьютера.
+                            </div>
+                        </div>
+
+                        <div style="display: flex; flex-direction: column; gap: 8px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
+                                <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
+                                    <input type="checkbox" id="md-ai-self-heal" checked style="width: 16px; height: 16px;">
+                                    <span><strong>Автономное самоисправление при сбоях</strong> (устранение зависших процессов msiexec/setup, снятие блокировок)</span>
+                                </label>
+                                <div style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8;">
+                                    <span>Кол-во повторов:</span>
+                                    <select id="md-ai-max-retries" class="md-select" style="padding: 3px 8px; font-size: 12px;">
+                                        <option value="1">1</option>
+                                        <option value="2" selected>2</option>
+                                        <option value="3">3</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
+                                <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
+                                    <input type="checkbox" id="md-ai-autoclean" checked style="width: 16px; height: 16px;">
+                                    <span><strong>Автоматическая очистка</strong> (удалять установочный файл с удаленного ПК после подтверждения успеха)</span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                `;
+
+                footer.innerHTML = `
+                    <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.closeModal()">Отмена</button>
+                    <button class="md-btn md-btn-ai" id="md-ai-start-btn" style="font-size: 14px; padding: 9px 20px;" onclick="window.MultiDeployPlugin.startAiDeployment()">
+                        🤖 Запустить ИИ-Агента развёртывания
+                    </button>
+                `;
+
+                self.setupDragAndDrop();
+                self.filterNodes();
+            },
+
+            selectNodesByPharmacyText: function () {
+                var self = this;
+                var textEl = document.getElementById('md-ai-targets-text');
+                var statusEl = document.getElementById('md-ai-match-status');
+                if (!textEl) return;
+
+                var raw = textEl.value.trim();
+                if (!raw) {
+                    if (statusEl) statusEl.innerText = 'Введите номера или названия аптек';
+                    return;
+                }
+
+                var tokens = raw.split(/[\r\n,;]+/).map(function (t) { return t.trim(); }).filter(function (t) { return t.length > 0; });
+                if (tokens.length === 0) return;
+
+                var matchedCount = 0;
+                var onlineCount = 0;
+                self.selectedNodes = {};
+
+                self.nodes.forEach(function (n) {
+                    var nName = (n.name || '').toLowerCase();
+                    var nIp = (n.ip || '').toLowerCase();
+                    var nId = (n._id || '').toLowerCase();
+
+                    var isMatched = tokens.some(function (token) {
+                        var tLow = token.toLowerCase();
+                        if (nName.indexOf(tLow) !== -1 || nIp.indexOf(tLow) !== -1 || nId.indexOf(tLow) !== -1) return true;
+                        if (/^\d+$/.test(tLow)) {
+                            var reg = new RegExp('(^|[^0-9])' + tLow + '([^0-9]|$)', 'i');
+                            return reg.test(nName);
+                        }
+                        return false;
+                    });
+
+                    if (isMatched) {
+                        self.selectedNodes[n._id] = true;
+                        matchedCount++;
+                        if (n.online) onlineCount++;
+                    }
+                });
+
+                self.filterNodes();
+                if (statusEl) {
+                    statusEl.innerText = '✅ Найдено и выделено: ' + matchedCount + ' компьютеров (' + onlineCount + ' в сети)';
+                }
+            },
+
+            onAiPresetChange: function (val) {
+                var argsEl = document.getElementById('md-ai-run-args');
+                if (!argsEl) return;
+                if (val === 'msi') argsEl.value = '/qn /norestart';
+                else if (val === 'inno') argsEl.value = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
+                else if (val === 'nsis') argsEl.value = '/S';
+                else if (val === 'installshield') argsEl.value = '/s /v"/qn"';
+                else if (val === 'ps1') argsEl.value = '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden';
+                else if (val === 'cmd') argsEl.value = '/C';
+                else if (val === 'custom') argsEl.value = '';
+            },
+
+            handleAiFileSelect: function (files) {
+                var self = this;
+                if (!files || !files[0]) return;
+                var file = files[0];
+                self.uploadedFile = { file: file, fileName: file.name, fileSize: file.size };
+                self.uploadedFiles = [file];
+
+                var infoEl = document.getElementById('md-file-info');
+                if (infoEl) {
+                    infoEl.innerHTML = `
+                        <div style="font-size: 20px; color: #34d399; margin-bottom: 4px;">✅ Файл готов к установке</div>
+                        <div style="font-weight: 600; font-size: 14px;">${file.name} (${self.formatBytes(file.size)})</div>
+                        <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">ИИ-Агент проверит установку после передачи.</div>
+                    `;
+                }
+
+                var lower = file.name.toLowerCase();
+                var presetEl = document.getElementById('md-ai-preset');
+                if (presetEl) {
+                    if (lower.endsWith('.msi')) {
+                        presetEl.value = 'msi';
+                        self.onAiPresetChange('msi');
+                    } else if (lower.endsWith('.ps1')) {
+                        presetEl.value = 'ps1';
+                        self.onAiPresetChange('ps1');
+                    } else if (lower.endsWith('.bat') || lower.endsWith('.cmd')) {
+                        presetEl.value = 'cmd';
+                        self.onAiPresetChange('cmd');
+                    }
+                }
+            },
+
+            renderSettingsTab: function () {
+                var self = this;
+                var body = document.getElementById('md-content-body');
+                var footer = document.getElementById('md-footer-controls');
+
+                body.innerHTML = `
+                    <div style="text-align: center; padding: 40px; color: #94a3b8;">
+                        <div style="font-size: 24px; margin-bottom: 8px;">⏳</div>
+                        <div>Загрузка настроек ИИ...</div>
+                    </div>
+                `;
+
+                fetch('/plugin/multideploy/api/settings')
+                    .then(function (r) { return r.json(); })
+                    .then(function (data) {
+                        var cfg = (data && data.settings) || {
+                            aiBaseUrl: 'https://ai.starimg.ru/v1',
+                            aiApiKey: '',
+                            aiModel: 'gpt-6.2-sol',
+                            aiMaxRetries: 2,
+                            aiAutoClean: true,
+                            aiVerificationTimeout: 180
+                        };
+                        self.pluginSettings = cfg;
+
+                        body.innerHTML = `
+                            <div class="md-card" style="border-left: 4px solid #38bdf8;">
+                                <div class="md-section-title" style="color: #38bdf8;">⚙️ ПАРАМЕТРЫ ПОДКЛЮЧЕНИЯ К ИИ (OpenAI-совместимое API)</div>
+                                <div style="display: flex; flex-direction: column; gap: 14px; margin-top: 12px;">
+                                    <div>
+                                        <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Базовый URL API (Base URL):</label>
+                                        <input type="text" id="md-cfg-url" class="md-input" style="width: 100%; box-sizing: border-box;" value="${cfg.aiBaseUrl || 'https://ai.starimg.ru/v1'}" onclick="event.stopPropagation(); this.focus();">
+                                        <div style="font-size: 11px; color: #64748b; margin-top: 2px;">Эндпоинт OpenAI-совместимого сервиса (например https://ai.starimg.ru/v1)</div>
+                                    </div>
+                                    <div>
+                                        <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">API-Ключ (Bearer Token):</label>
+                                        <div style="display: flex; gap: 8px;">
+                                            <input type="password" id="md-cfg-key" class="md-input" style="flex: 1;" value="${cfg.aiApiKey || ''}" onclick="event.stopPropagation(); this.focus();">
+                                            <button class="md-btn md-btn-secondary" onclick="var el = document.getElementById('md-cfg-key'); el.type = el.type === 'password' ? 'text' : 'password';">👁️</button>
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Модель ИИ по умолчанию:</label>
+                                        <div style="display: flex; gap: 8px; align-items: center;">
+                                            <input type="text" id="md-cfg-model" class="md-input" style="flex: 1;" value="${cfg.aiModel || 'gpt-6.2-sol'}" onclick="event.stopPropagation(); this.focus();">
+                                            <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 6px 10px;" onclick="document.getElementById('md-cfg-model').value = 'gpt-6.2-sol'">gpt-6.2-sol</button>
+                                            <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 6px 10px;" onclick="document.getElementById('md-cfg-model').value = 'gpt-6-luna'">gpt-6-luna</button>
+                                            <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 6px 10px;" onclick="document.getElementById('md-cfg-model').value = 'gpt-6.2-astra'">gpt-6.2-astra</button>
+                                        </div>
+                                    </div>
+                                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                                        <div>
+                                            <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Таймаут запросов к ИИ (сек):</label>
+                                            <input type="number" id="md-cfg-timeout" class="md-input" style="width: 100%; box-sizing: border-box;" value="${cfg.aiVerificationTimeout || 180}">
+                                        </div>
+                                        <div>
+                                            <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Попыток самоисправления по умолчанию:</label>
+                                            <select id="md-cfg-retries" class="md-select" style="width: 100%;">
+                                                <option value="1" ${cfg.aiMaxRetries == 1 ? 'selected' : ''}>1</option>
+                                                <option value="2" ${cfg.aiMaxRetries == 2 ? 'selected' : ''}>2</option>
+                                                <option value="3" ${cfg.aiMaxRetries == 3 ? 'selected' : ''}>3</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="md-cfg-status-box" style="margin-top: 12px; display: none;"></div>
+                        `;
+
+                        footer.innerHTML = `
+                            <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.closeModal()">Закрыть</button>
+                            <button class="md-btn md-btn-secondary" id="md-cfg-test-btn" onclick="window.MultiDeployPlugin.testAiConnection()">🧪 Проверить подключение к ИИ</button>
+                            <button class="md-btn md-btn-success" id="md-cfg-save-btn" onclick="window.MultiDeployPlugin.saveAiSettings()">💾 Сохранить настройки</button>
+                        `;
+                    })
+                    .catch(function (e) {
+                        body.innerHTML = '<div style="color: #f87171; padding: 30px; text-align: center;">Ошибка загрузки настроек: ' + e.message + '</div>';
+                    });
+            },
+
+            testAiConnection: function () {
+                var testBtn = document.getElementById('md-cfg-test-btn');
+                var statusBox = document.getElementById('md-cfg-status-box');
+                if (testBtn) { testBtn.disabled = true; testBtn.innerText = 'Проверка...'; }
+                if (statusBox) statusBox.style.display = 'none';
+
+                var payload = {
+                    aiBaseUrl: document.getElementById('md-cfg-url').value.trim(),
+                    aiApiKey: document.getElementById('md-cfg-key').value.trim(),
+                    aiModel: document.getElementById('md-cfg-model').value.trim()
+                };
+
+                fetch('/plugin/multideploy/api/ai-test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                    if (testBtn) { testBtn.disabled = false; testBtn.innerText = '🧪 Проверить подключение к ИИ'; }
+                    if (!statusBox) return;
+                    statusBox.style.display = 'block';
+                    if (res.ok) {
+                        statusBox.innerHTML = `
+                            <div style="background: #064e3b; border: 1px solid #059669; color: #34d399; padding: 12px; border-radius: 6px; font-size: 13px;">
+                                ✅ <strong>Подключение успешно!</strong> Модель <code>${res.model}</code> ответила за ${res.latencyMs} мс: "${res.reply}".
+                            </div>
+                        `;
+                    } else {
+                        statusBox.innerHTML = `
+                            <div style="background: #7f1d1d; border: 1px solid #dc2626; color: #fca5a5; padding: 12px; border-radius: 6px; font-size: 13px;">
+                                ❌ <strong>Ошибка подключения:</strong> ${res.error || 'Неизвестная ошибка'}
+                            </div>
+                        `;
+                    }
+                })
+                .catch(function (e) {
+                    if (testBtn) { testBtn.disabled = false; testBtn.innerText = '🧪 Проверить подключение к ИИ'; }
+                    if (!statusBox) return;
+                    statusBox.style.display = 'block';
+                    statusBox.innerHTML = `
+                        <div style="background: #7f1d1d; border: 1px solid #dc2626; color: #fca5a5; padding: 12px; border-radius: 6px; font-size: 13px;">
+                            ❌ <strong>Сетевая ошибка:</strong> ${e.message}
+                        </div>
+                    `;
+                });
+            },
+
+            saveAiSettings: function () {
+                var saveBtn = document.getElementById('md-cfg-save-btn');
+                var statusBox = document.getElementById('md-cfg-status-box');
+                if (saveBtn) { saveBtn.disabled = true; saveBtn.innerText = 'Сохранение...'; }
+
+                var newCfg = {
+                    aiBaseUrl: document.getElementById('md-cfg-url').value.trim(),
+                    aiApiKey: document.getElementById('md-cfg-key').value.trim(),
+                    aiModel: document.getElementById('md-cfg-model').value.trim(),
+                    aiVerificationTimeout: parseInt(document.getElementById('md-cfg-timeout').value) || 180,
+                    aiMaxRetries: parseInt(document.getElementById('md-cfg-retries').value) || 2
+                };
+
+                fetch('/plugin/multideploy/api/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(newCfg)
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                    if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '💾 Сохранить настройки'; }
+                    if (!statusBox) return;
+                    statusBox.style.display = 'block';
+                    if (res.ok) {
+                        statusBox.innerHTML = `
+                            <div style="background: #064e3b; border: 1px solid #059669; color: #34d399; padding: 12px; border-radius: 6px; font-size: 13px;">
+                                ✅ <strong>Настройки успешно сохранены!</strong>
+                            </div>
+                        `;
+                    } else {
+                        statusBox.innerHTML = `
+                            <div style="background: #7f1d1d; border: 1px solid #dc2626; color: #fca5a5; padding: 12px; border-radius: 6px; font-size: 13px;">
+                                ❌ <strong>Ошибка сохранения:</strong> ${res.error || 'Неизвестная ошибка'}
+                            </div>
+                        `;
+                    }
+                })
+                .catch(function (e) {
+                    if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '💾 Сохранить настройки'; }
+                    if (!statusBox) return;
+                    statusBox.style.display = 'block';
+                    statusBox.innerHTML = `
+                        <div style="background: #7f1d1d; border: 1px solid #dc2626; color: #fca5a5; padding: 12px; border-radius: 6px; font-size: 13px;">
+                            ❌ <strong>Ошибка:</strong> ${e.message}
+                        </div>
+                    `;
+                });
+            },
+
+            addAiLog: function (node, text) {
+                var time = new Date().toLocaleTimeString('ru-RU');
+                var entry = '[' + time + '] ' + text;
+                node.log = node.log || [];
+                node.log.push(entry);
+                if (node.log.length > 60) node.log.shift();
+            },
+
+            startAiDeployment: function () {
+                var self = this;
+                var targetIds = Object.keys(self.selectedNodes);
+
+                if (targetIds.length === 0) {
+                    alert('Пожалуйста, выберите хотя бы одну аптеку или компьютер.');
+                    return;
+                }
+                if (!self.uploadedFile || !self.uploadedFile.file) {
+                    alert('Пожалуйста, выберите установочный файл для развёртывания.');
+                    return;
+                }
+
+                var destPath = document.getElementById('md-ai-dest-path').value.trim();
+                var runArgs = document.getElementById('md-ai-run-args').value.trim();
+                var tag = (document.getElementById('md-ai-tag').value || '').trim();
+                var selfHeal = document.getElementById('md-ai-self-heal').checked;
+                var maxRetries = parseInt(document.getElementById('md-ai-max-retries').value) || 2;
+                var autoClean = document.getElementById('md-ai-autoclean').checked;
+                var concurrency = parseInt(document.getElementById('md-ai-concurrency').value) || 3;
+
+                var job = {
+                    jobId: 'ai_' + Date.now(),
+                    isAiAgent: true,
+                    startTime: Date.now(),
+                    files: self.uploadedFiles || [self.uploadedFile.file],
+                    fileIndex: 0,
+                    file: (self.uploadedFiles || [self.uploadedFile.file])[0],
+                    fileName: (self.uploadedFiles || [self.uploadedFile.file])[0].name,
+                    fileSize: (self.uploadedFiles || [self.uploadedFile.file])[0].size,
+                    destPath: destPath,
+                    runAfter: true,
+                    runArgs: runArgs,
+                    tag: tag,
+                    selfHeal: selfHeal,
+                    maxRetries: maxRetries,
+                    autoClean: autoClean,
+                    maxConcurrent: Math.max(1, Math.min(concurrency, 10)),
+                    activeTransfers: 0,
+                    totalCount: targetIds.length,
+                    status: 'in_progress',
+                    cancelled: false,
+                    nodes: {},
+                    aiReport: null
+                };
+
+                self.nodes.forEach(function (n) {
+                    if (targetIds.indexOf(n._id) >= 0) {
+                        job.nodes[n._id] = {
+                            nodeId: n._id,
+                            name: n.name || n._id,
+                            os: n.os || '',
+                            osdesc: n.osdesc || '',
+                            ip: n.ip || '',
+                            status: 'queued',
+                            stageText: 'В очереди',
+                            progress: 0,
+                            bytesTransferred: 0,
+                            speed: 0,
+                            attempts: 1,
+                            exitCode: null,
+                            error: null,
+                            probeData: null,
+                            aiVerdict: null,
+                            tagAdded: false,
+                            cleanedUp: false,
+                            log: ['[ИИ-Агент] Добавлен в очередь развёртывания']
+                        };
+                    }
+                });
+
+                self.nativeJob = job;
+                self.activeJobId = job.jobId;
+                self.switchTab('monitor');
+                self.startAiDeploymentExecution(job);
+            },
+
+            startAiDeploymentExecution: function (job) {
+                var self = this;
+
+                function schedule() {
+                    if (job.cancelled) {
+                        for (var cid in job.nodes) {
+                            if (job.nodes[cid].status === 'queued' || job.nodes[cid].status === 'uploading' || job.nodes[cid].status === 'running') {
+                                job.nodes[cid].status = 'failed';
+                                job.nodes[cid].error = 'Отменено пользователем';
+                                self.addAiLog(job.nodes[cid], '⏹️ Отменено пользователем');
+                            }
+                        }
+                        job.status = 'cancelled';
+                        self.storeNativeHistory(job);
+                        self.updateMonitorUI(job);
+                        return;
+                    }
+
+                    while (job.activeTransfers < job.maxConcurrent) {
+                        var nextNodeId = null;
+                        for (var id in job.nodes) {
+                            if (job.nodes[id].status === 'queued') {
+                                nextNodeId = id;
+                                break;
+                            }
+                        }
+                        if (!nextNodeId) break;
+
+                        (function (nodeId) {
+                            var node = job.nodes[nodeId];
+                            job.activeTransfers++;
+                            self.processAiNode(job, nodeId).then(function () {
+                                job.activeTransfers--;
+                                self.updateMonitorUI(job);
+                                schedule();
+                            });
+                        })(nextNodeId);
+                    }
+
+                    var hasPending = false;
+                    for (var nid in job.nodes) {
+                        var st = job.nodes[nid].status;
+                        if (st === 'queued' || st === 'uploading' || st === 'running' || st === 'probing' || st === 'verifying' || st === 'remediating') {
+                            hasPending = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasPending && job.activeTransfers === 0 && job.status === 'in_progress') {
+                        job.status = 'completed';
+                        self.storeNativeHistory(job);
+                        self.updateMonitorUI(job);
+                        self.generateAiReport(job);
+                    }
+
+                    self.updateMonitorUI(job);
+                }
+
+                schedule();
+            },
+
+            processAiNode: function (job, nodeId) {
+                var self = this;
+                var node = job.nodes[nodeId];
+
+                function runAttempt() {
+                    if (job.cancelled) return Promise.resolve();
+
+                    node.status = 'uploading';
+                    node.stageText = '📥 Передача файла (' + node.attempts + '-я попытка)...';
+                    self.addAiLog(node, '📥 Начало передачи файла ' + job.fileName + ' (попытка ' + node.attempts + ')');
+                    self.updateMonitorUI(job);
+
+                    return self.sendNativeFile(job, nodeId)
+                        .then(function () {
+                            if (job.cancelled) throw new Error('Отменено');
+                            node.progress = 100;
+                            node.bytesTransferred = job.fileSize;
+                            node.status = 'running';
+                            node.stageText = '⚙️ Тихая установка (' + (job.runArgs || 'silent') + ')...';
+                            self.addAiLog(node, '⚙️ Запуск тихой установки: ' + job.fileName + ' ' + (job.runArgs || ''));
+                            self.updateMonitorUI(job);
+                            return self.runNativeFile(job, nodeId);
+                        })
+                        .then(function (exitCode) {
+                            if (job.cancelled) throw new Error('Отменено');
+                            node.exitCode = exitCode;
+                            self.addAiLog(node, '📊 Установщик завершился с кодом возврата: ' + exitCode);
+                            node.status = 'probing';
+                            node.stageText = '🔍 Сбор телеметрии реестра и процессов...';
+                            self.updateMonitorUI(job);
+                            return self.runAiProbe(job, nodeId, exitCode);
+                        })
+                        .then(function (probeData) {
+                            if (job.cancelled) throw new Error('Отменено');
+                            node.probeData = probeData;
+                            node.status = 'verifying';
+                            node.stageText = '🤖 ИИ-Анализ телеметрии...';
+                            self.addAiLog(node, '🤖 Отправка телеметрии на верификацию в ИИ (выход: ' + node.exitCode + ', процессов: ' + (probeData.installerProcs ? probeData.installerProcs.length : 0) + ')');
+                            self.updateMonitorUI(job);
+                            return self.verifyAiProbe(job, node, probeData);
+                        })
+                        .then(function (verdict) {
+                            node.aiVerdict = verdict;
+                            self.addAiLog(node, '🤖 Заключение ИИ: ' + (verdict.installed ? '✅ УСПЕШНО' : '❌ СБОЙ') + ' (уверенность ' + verdict.confidence + '%): ' + verdict.summary);
+
+                            if (verdict.installed) {
+                                return self.onAiNodeSuccess(job, nodeId);
+                            } else {
+                                if (job.selfHeal && node.attempts <= job.maxRetries) {
+                                    node.status = 'remediating';
+                                    node.stageText = '🛠️ Самоисправление (' + node.attempts + '/' + job.maxRetries + ')...';
+                                    self.addAiLog(node, '🛠️ Применение самоисправления: ' + (verdict.remediation || 'Завершение зависших процессов'));
+                                    self.updateMonitorUI(job);
+                                    return self.applyAiRemediation(job, nodeId, verdict)
+                                        .then(function () {
+                                            node.attempts++;
+                                            node.progress = 0;
+                                            node.bytesTransferred = 0;
+                                            node.error = null;
+                                            return new Promise(function (resolve) { setTimeout(resolve, 4000); });
+                                        })
+                                        .then(runAttempt);
+                                } else {
+                                    node.status = 'failed';
+                                    node.stageText = '❌ Ошибка установки (подтверждено ИИ)';
+                                    node.error = verdict.summary;
+                                    self.addAiLog(node, '❌ Все попытки исчерпаны. Установка не выполнена: ' + verdict.summary);
+                                }
+                            }
+                        })
+                        .catch(function (err) {
+                            if (job.cancelled) return;
+                            self.addAiLog(node, '⚠️ Исключение в процессе: ' + err.message);
+                            if (job.selfHeal && node.attempts <= job.maxRetries) {
+                                node.status = 'remediating';
+                                node.stageText = '🛠️ Повтор после сбоя (' + node.attempts + '/' + job.maxRetries + ')...';
+                                self.updateMonitorUI(job);
+                                return self.applyAiRemediation(job, nodeId, { action: 'kill_and_retry' })
+                                    .then(function () {
+                                        node.attempts++;
+                                        node.progress = 0;
+                                        node.bytesTransferred = 0;
+                                        return new Promise(function (resolve) { setTimeout(resolve, 4000); });
+                                    })
+                                    .then(runAttempt);
+                            } else {
+                                node.status = 'failed';
+                                node.stageText = '❌ Ошибка';
+                                node.error = err.message;
+                            }
+                        });
+                }
+
+                return runAttempt();
+            },
+
+            onAiNodeSuccess: function (job, nodeId) {
+                var self = this;
+                var node = job.nodes[nodeId];
+
+                var p = Promise.resolve();
+
+                if (job.tag && job.tag.trim()) {
+                    var tagVal = job.tag.trim();
+                    node.stageText = '🏷️ Добавление тега [' + tagVal + '] в MeshCentral...';
+                    self.updateMonitorUI(job);
+                    p = p.then(function () {
+                        return fetch('/plugin/multideploy/api/add-tag', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ nodeId: nodeId, tag: tagVal })
+                        })
+                        .then(function (r) { return r.json(); })
+                        .then(function (res) {
+                            if (res.ok) {
+                                node.tagAdded = true;
+                                self.addAiLog(node, '🏷️ Тег [' + tagVal + '] успешно добавлен устройству в MeshCentral');
+                                self.nodes.forEach(function (n) {
+                                    if (n._id === nodeId) {
+                                        n.tags = n.tags || [];
+                                        if (n.tags.indexOf(tagVal) === -1) n.tags.push(tagVal);
+                                    }
+                                });
+                            } else {
+                                self.addAiLog(node, '⚠️ Не удалось добавить тег: ' + (res.error || 'ошибка'));
+                            }
+                        })
+                        .catch(function (e) {
+                            self.addAiLog(node, '⚠️ Ошибка запроса тега: ' + e.message);
+                        });
+                    });
+                }
+
+                if (job.autoClean) {
+                    p = p.then(function () {
+                        node.stageText = '🧹 Удаление временного файла...';
+                        self.updateMonitorUI(job);
+                        return self.cleanRemoteFile(job, nodeId);
+                    });
+                }
+
+                return p.then(function () {
+                    node.status = 'completed';
+                    node.progress = 100;
+                    node.stageText = '✅ Успешно установлено и проверено ИИ' + (node.tagAdded ? ' (тег присвоен)' : '');
+                    self.addAiLog(node, '🎉 Завершено успешно! ПО установлено, проверено ИИ');
+                });
+            },
+
+            runAiProbe: function (job, nodeId, lastExitCode) {
+                var self = this;
+                var node = job.nodes[nodeId];
+                var target = self.getNativeTarget(job, node);
+                var searchBase = job.fileName.replace(/\.[^/.]+$/, '');
+
+                var token = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (x) { return x.toString(16).padStart(2, '0'); }).join('');
+                var marker = 'MULTIDEPLOY_PROBE_' + token + '_';
+                var command;
+
+                if (target.isWindows) {
+                    var script = [
+                        "$ErrorActionPreference = 'SilentlyContinue';",
+                        "$ProgressPreference = 'SilentlyContinue';",
+                        "$target = '" + target.fullPath.replace(/'/g, "''") + "';",
+                        "$search = '" + searchBase.replace(/'/g, "''") + "';",
+                        "$res = @{ exitCode = " + (lastExitCode !== null ? lastExitCode : 0) + "; fileExists = (Test-Path $target); fileSize = 0; installed = @(); installerProcs = @(); recentEvents = @() };",
+                        "if ($res.fileExists) { try { $res.fileSize = (Get-Item $target).Length } catch {} };",
+                        "$p = Get-Process -Name msiexec, setup, installer, is_setup -ErrorAction SilentlyContinue | Select-Object -Property Id, ProcessName;",
+                        "if ($p) { $res.installerProcs = @($p | ForEach-Object { @{ id = $_.Id; name = $_.ProcessName } }) };",
+                        "$reg = @('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');",
+                        "$matched = Get-ItemProperty $reg -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and ($_.DisplayName -like ('*' + $search + '*') -or $_.Publisher -like ('*' + $search + '*')) } | Select-Object -Property DisplayName, DisplayVersion, Publisher, InstallDate -First 5;",
+                        "if ($matched) { $res.installed = @($matched | ForEach-Object { @{ name = $_.DisplayName; version = $_.DisplayVersion; publisher = $_.Publisher; date = $_.InstallDate } }) };",
+                        "$ev = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MsiInstaller'} -MaxEvents 5 -ErrorAction SilentlyContinue | Select-Object -Property Id, Message;",
+                        "if ($ev) { $res.recentEvents = @($ev | ForEach-Object { @{ id = $_.Id; message = if ($_.Message.Length -gt 200) { $_.Message.Substring(0, 200) } else { $_.Message } } }) };",
+                        "$json = $res | ConvertTo-Json -Compress -Depth 4;",
+                        "Write-Output ('" + marker + "' + $json + '_PROBE_END')"
+                    ].join(' ');
+
+                    var bytes = '';
+                    for (var i = 0; i < script.length; i++) {
+                        var code = script.charCodeAt(i);
+                        bytes += String.fromCharCode(code & 255, code >>> 8);
+                    }
+                    command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + btoa(bytes);
+                } else {
+                    var safePath = target.fullPath.replace(/'/g, "'\\''");
+                    var safeSearch = searchBase.replace(/'/g, "'\\''");
+                    command = [
+                        'res_exists=0; res_sz=0;',
+                        'if [ -f \'' + safePath + '\' ]; then res_exists=1; res_sz=$(stat -c%s \'' + safePath + '\' 2>/dev/null || echo 0); fi;',
+                        'dpkg_info=""; if command -v dpkg-query >/dev/null 2>&1; then dpkg_info=$(dpkg-query -l \'*' + safeSearch + '*\' 2>/dev/null | tail -n 5); fi;',
+                        'printf "\\n' + marker + '{\\"exitCode\\":%d,\\"fileExists\\":%s,\\"fileSize\\":%s,\\"installedInfo\\":\\"%s\\"}_PROBE_END\\n" "' + (lastExitCode !== null ? lastExitCode : 0) + '" "$([ $res_exists -eq 1 ] && echo true || echo false)" "$res_sz" "$(echo "$dpkg_info" | tr \'\\n\' \' \' | sed \'s/"/\\\\"/g\')"'
+                    ].join(' ');
+                }
+
+                return new Promise(function (resolve) {
+                    var socket = meshserver.socket;
+                    if (!socket || !socket.addEventListener) {
+                        resolve({ exitCode: lastExitCode, fallback: true });
+                        return;
+                    }
+
+                    var responseId = 'multideploy-probe-' + token;
+                    var timer = setTimeout(function () {
+                        cleanup();
+                        resolve({ exitCode: lastExitCode, timeout: true });
+                    }, 45000);
+
+                    function cleanup() {
+                        clearTimeout(timer);
+                        socket.removeEventListener('message', onMsg);
+                    }
+
+                    function onMsg(evt) {
+                        var msg;
+                        try { msg = JSON.parse(evt.data); } catch (e) { return; }
+                        if (msg.responseid !== responseId) return;
+                        if (msg.action !== 'msg' || msg.type !== 'runcommands') return;
+
+                        var resStr = String(msg.result || '');
+                        var regex = new RegExp(marker + '([\\s\\S]*?)_PROBE_END');
+                        var m = resStr.match(regex);
+                        if (m && m[1]) {
+                            cleanup();
+                            try {
+                                var parsed = JSON.parse(m[1].trim());
+                                resolve(parsed);
+                            } catch (pe) {
+                                resolve({ exitCode: lastExitCode, raw: m[1] });
+                            }
+                        }
+                    }
+
+                    socket.addEventListener('message', onMsg);
+                    try {
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, reply: true, responseid: responseId });
+                    } catch (e) {
+                        cleanup();
+                        resolve({ exitCode: lastExitCode, error: e.message });
+                    }
+                });
+            },
+
+            verifyAiProbe: function (job, node, probeData) {
+                var payload = {
+                    messages: [
+                        {
+                            role: 'system',
+                            content: 'Ты — автономный ИИ-инженер MeshCentral для аптечной сети. Проанализируй данные телеметрии установки ПО на удаленный компьютер и определи, прошла ли установка успешно. Отвечай строго в формате JSON без markdown блоков: {"installed": true/false, "confidence": 0-100, "summary": "краткое понятное резюме на русском", "retry_needed": true/false, "action": "none" | "kill_and_retry" | "manual", "remediation": "описание действия или команда"}'
+                        },
+                        {
+                            role: 'user',
+                            content: JSON.stringify({
+                                targetNode: node.name,
+                                fileName: job.fileName,
+                                runArgs: job.runArgs,
+                                exitCode: node.exitCode,
+                                attempt: node.attempts,
+                                telemetry: probeData
+                            })
+                        }
+                    ],
+                    temperature: 0.1
+                };
+
+                return fetch('/plugin/multideploy/api/ai-chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                    if (res.ok && res.data && res.data.choices && res.data.choices[0]) {
+                        var text = res.data.choices[0].message.content.trim();
+                        text = text.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+                        try {
+                            return JSON.parse(text);
+                        } catch (pe) {
+                            return {
+                                installed: node.exitCode === 0,
+                                confidence: 75,
+                                summary: text || 'Анализ завершен',
+                                retry_needed: node.exitCode !== 0,
+                                action: node.exitCode === 0 ? 'none' : 'kill_and_retry'
+                            };
+                        }
+                    }
+                    var isSuccess = node.exitCode === 0 || node.exitCode === 3010;
+                    return {
+                        installed: isSuccess,
+                        confidence: 70,
+                        summary: isSuccess ? 'Установка завершена успешно (код ' + node.exitCode + ')' : ('Ошибка установщика, код ' + node.exitCode),
+                        retry_needed: !isSuccess,
+                        action: isSuccess ? 'none' : 'kill_and_retry'
+                    };
+                })
+                .catch(function (e) {
+                    var isSuccess = node.exitCode === 0 || node.exitCode === 3010;
+                    return {
+                        installed: isSuccess,
+                        confidence: 60,
+                        summary: 'Эвристика: код ' + node.exitCode + ' (ИИ недоступен: ' + e.message + ')',
+                        retry_needed: !isSuccess,
+                        action: isSuccess ? 'none' : 'kill_and_retry'
+                    };
+                });
+            },
+
+            cleanRemoteFile: function (job, nodeId) {
+                var self = this;
+                var node = job.nodes[nodeId];
+                var target = self.getNativeTarget(job, node);
+                return new Promise(function (resolve) {
+                    var cmd = target.isWindows
+                        ? 'cmd.exe /c del /f /q "' + target.fullPath.replace(/"/g, '""') + '"'
+                        : 'rm -f "' + target.fullPath.replace(/"/g, '\\"') + '"';
+                    try {
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: cmd });
+                        self.addAiLog(node, '🧹 Временный файл дистрибутива удален');
+                    } catch (e) {}
+                    setTimeout(resolve, 1500);
+                });
+            },
+
+            applyAiRemediation: function (job, nodeId, verdict) {
+                var self = this;
+                var node = job.nodes[nodeId];
+                var target = self.getNativeTarget(job, node);
+                return new Promise(function (resolve) {
+                    var cmd = target.isWindows
+                        ? 'cmd.exe /c taskkill /F /IM msiexec.exe /IM setup.exe /T 2>nul & timeout /t 2 /nobreak >nul'
+                        : 'killall -9 msiexec setup 2>/dev/null; sleep 2';
+                    try {
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: cmd });
+                        self.addAiLog(node, '🛠️ Выполнено принудительное завершение зависших установщиков msiexec/setup');
+                    } catch (e) {}
+                    setTimeout(resolve, 3000);
+                });
+            },
+
+            generateAiReport: function (job) {
+                var self = this;
+                var nodesList = [];
+                for (var id in job.nodes) nodesList.push(job.nodes[id]);
+
+                var successNodes = nodesList.filter(function (n) { return n.status === 'completed'; });
+                var failedNodes = nodesList.filter(function (n) { return n.status === 'failed'; });
+                var remediatedNodes = nodesList.filter(function (n) { return n.attempts > 1; });
+
+                var payload = {
+                    messages: [
+                        {
+                            role: 'system',
+                            content: 'Ты — ведущий ИИ-инженер MeshCentral в аптечной сети. Составь официальный краткий и структурированный итоговый отчёт развёртывания в формате Markdown на русском языке. Включи: 1. Краткое резюме (всего аптек, успешно, процент успеха). 2. Присвоенный тег MeshCentral. 3. Автономно устранённые сбои (если были повторные попытки). 4. Проблемные узлы с причиной и чёткими рекомендациями. Будь краток и профессионален.'
+                        },
+                        {
+                            role: 'user',
+                            content: JSON.stringify({
+                                fileName: job.fileName,
+                                totalCount: job.totalCount,
+                                successCount: successNodes.length,
+                                failCount: failedNodes.length,
+                                tag: job.tag || 'без тега',
+                                successNodes: successNodes.map(function (n) { return { name: n.name, verdict: n.aiVerdict ? n.aiVerdict.summary : 'Успешно' }; }),
+                                failedNodes: failedNodes.map(function (n) { return { name: n.name, error: n.error, verdict: n.aiVerdict ? n.aiVerdict.summary : '' }; }),
+                                remediatedNodes: remediatedNodes.map(function (n) { return { name: n.name, attempts: n.attempts }; })
+                            })
+                        }
+                    ],
+                    temperature: 0.2
+                };
+
+                fetch('/plugin/multideploy/api/ai-chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                    if (res.ok && res.data && res.data.choices && res.data.choices[0]) {
+                        job.aiReport = res.data.choices[0].message.content.trim();
+                        self.storeNativeHistory(job);
+                        self.updateMonitorUI(job);
+                    }
+                })
+                .catch(function (e) {
+                    job.aiReport = '### Итоговый отчет развёртывания\n- **Всего аптек:** ' + job.totalCount + '\n- **Успешно:** ' + successNodes.length + '\n- **С ошибками:** ' + failedNodes.length + '\n- **Тег MeshCentral:** ' + (job.tag || 'не задан');
+                    self.updateMonitorUI(job);
+                });
+            },
+
+            toggleAiNodeLog: function (nodeId) {
+                this.expandedLogs[nodeId] = !this.expandedLogs[nodeId];
+                if (this.nativeJob) this.updateMonitorUI(this.nativeJob);
+            },
+
+            copyAiReportToClipboard: function () {
+                var el = document.getElementById('md-ai-report-text');
+                if (!el) return;
+                var text = el.innerText || el.textContent;
+                navigator.clipboard.writeText(text).then(function () {
+                    alert('📋 Итоговый отчёт скопирован в буфер обмена!');
+                }).catch(function () {
+                    alert('Не удалось скопировать текст в буфер');
+                });
             },
 
             renderNewTab: function () {
@@ -1880,15 +3154,16 @@ module.exports = function (parent) {
 
                     <div class="md-card">
                         <div class="md-section-title">Состояние по компьютерам в реальном времени</div>
-                        <div class="md-nodes-table-wrap" style="max-height: 240px;">
+                        <div class="md-nodes-table-wrap" style="max-height: 280px;">
                             <table class="md-table">
                                 <thead>
-                                    <tr>
+                                    <tr id="md-monitor-th-row">
                                         <th>Компьютер</th>
-                                        <th style="width: 140px;">Статус</th>
+                                        <th style="width: 150px;">Статус</th>
                                         <th>Прогресс передачи</th>
-                                        <th style="width: 90px;">Скорость</th>
-                                        <th>Результат / Ошибка</th>
+                                        <th style="width: 140px;">Скорость / Этап</th>
+                                        <th>Результат / Заключение ИИ</th>
+                                        <th style="width: 80px;">Лог</th>
                                     </tr>
                                 </thead>
                                 <tbody id="md-monitor-tbody">
@@ -1896,6 +3171,7 @@ module.exports = function (parent) {
                                 </tbody>
                             </table>
                         </div>
+                        <div id="md-ai-report-container"></div>
                     </div>
                 `;
 
@@ -1906,8 +3182,11 @@ module.exports = function (parent) {
                     <button class="md-btn md-btn-secondary" id="md-retry-btn" onclick="window.MultiDeployPlugin.retryFailedCurrentJob()" style="display: none;">
                         🔁 Повторить неудачные
                     </button>
+                    <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.switchTab('ai')">
+                        🤖 Новая отправка ИИ
+                    </button>
                     <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.switchTab('new')">
-                        ➕ Новая отправка
+                        📁 Обычная отправка
                     </button>
                 `;
 
@@ -1943,10 +3222,14 @@ module.exports = function (parent) {
                 var fnEl = document.getElementById('md-job-filename');
                 if (!fnEl) return;
 
-                fnEl.innerText = job.fileName || 'Файл';
+                fnEl.innerText = (job.isAiAgent ? '🤖 ' : '') + (job.fileName || 'Файл');
                 var metaEl = document.getElementById('md-job-meta');
                 if (metaEl) {
-                    metaEl.innerText = 'Размер: ' + self.formatBytes(job.fileSize) + ' | Назначение: ' + (job.destPath || 'По умолчанию');
+                    var metaText = 'Размер: ' + self.formatBytes(job.fileSize) + ' | Назначение: ' + (job.destPath || 'По умолчанию');
+                    if (job.isAiAgent) {
+                        metaText += ' | Тег: ' + (job.tag || 'без тега') + ' | Самоисправление: ' + (job.selfHeal ? ('до ' + job.maxRetries + ' повт.') : 'выкл');
+                    }
+                    metaEl.innerText = metaText;
                 }
 
                 var successCount = 0;
@@ -1955,6 +3238,28 @@ module.exports = function (parent) {
                 var totalBytesTarget = job.fileSize * job.totalCount;
                 var totalBytesDone = 0;
 
+                var thCols = document.getElementById('md-monitor-th-row');
+                if (thCols) {
+                    if (job.isAiAgent) {
+                        thCols.innerHTML = `
+                            <th>Аптека / Компьютер</th>
+                            <th style="width: 170px;">Этап / Статус</th>
+                            <th style="width: 160px;">Прогресс</th>
+                            <th style="width: 120px;">Попытка</th>
+                            <th>ИИ-Заключение / Результат</th>
+                            <th style="width: 90px;">Действия</th>
+                        `;
+                    } else {
+                        thCols.innerHTML = `
+                            <th>Компьютер</th>
+                            <th style="width: 140px;">Статус</th>
+                            <th>Прогресс передачи</th>
+                            <th style="width: 90px;">Скорость</th>
+                            <th colspan="2">Результат / Ошибка</th>
+                        `;
+                    }
+                }
+
                 var tbody = document.getElementById('md-monitor-tbody');
                 var rowsHtml = '';
 
@@ -1962,43 +3267,114 @@ module.exports = function (parent) {
                     var n = job.nodes[nodeId];
                     totalBytesDone += (n.bytesTransferred || 0);
 
-                    var badge = '';
-                    if (n.status === 'completed') {
-                        successCount++;
-                        badge = '<span class="md-badge md-badge-completed">✅ Завершено</span>';
-                    } else if (n.status === 'running') {
-                        inProgCount++;
-                        badge = '<span class="md-badge md-badge-downloading">\u23f3 \u0412\u044b\u043f\u043e\u043b\u043d\u0435\u043d\u0438\u0435</span>';
-                    } else if (n.status === 'downloading') {
-                        inProgCount++;
-                        badge = '<span class="md-badge md-badge-downloading">🚀 Загрузка (' + (n.progress || 0) + '%)</span>';
-                    } else if (n.status === 'failed') {
-                        failCount++;
-                        badge = '<span class="md-badge md-badge-failed">❌ Ошибка</span>';
+                    if (job.isAiAgent) {
+                        var badge = '';
+                        if (n.status === 'completed') {
+                            successCount++;
+                            badge = '<span class="md-badge md-badge-completed">✅ Успешно</span>';
+                            if (n.tagAdded) badge += ' <span class="md-badge md-badge-tagged">🏷️ ' + (job.tag || 'Тег') + '</span>';
+                        } else if (n.status === 'remediating') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-remediating">🛠️ Исправление (' + n.attempts + ')</span>';
+                        } else if (n.status === 'verifying') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-verifying">🤖 ИИ-Анализ</span>';
+                        } else if (n.status === 'probing') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-verifying">🔍 Телеметрия</span>';
+                        } else if (n.status === 'running') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-running">⚙️ Установка</span>';
+                        } else if (n.status === 'uploading') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-downloading">📥 Загрузка (' + (n.progress || 0) + '%)</span>';
+                        } else if (n.status === 'failed') {
+                            failCount++;
+                            badge = '<span class="md-badge md-badge-failed">❌ Сбой</span>';
+                        } else {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
+                        }
+
+                        var stageOrVerdict = (n.aiVerdict && n.aiVerdict.summary) 
+                            ? n.aiVerdict.summary 
+                            : (n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.stageText || n.status));
+
+                        var isLogExpanded = !!self.expandedLogs[nodeId];
+                        var logCount = (n.log && n.log.length) || 0;
+                        var logBtnText = isLogExpanded ? 'Скрыть лог' : ('📜 Лог (' + logCount + ')');
+
+                        rowsHtml += `
+                            <tr>
+                                <td><strong>${n.name || nodeId}</strong><div style="font-size: 11px; color: #64748b;">${n.ip || ''}</div></td>
+                                <td>${badge}</td>
+                                <td>
+                                    <div class="md-progress-bar-bg">
+                                        <div class="md-progress-bar-fill" style="width: ${n.progress || 0}%;"></div>
+                                    </div>
+                                    <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
+                                        ${n.stageText || ''}
+                                    </div>
+                                </td>
+                                <td style="font-size: 12px; color: #94a3b8;">Попытка ${n.attempts || 1} из ${job.maxRetries + 1}</td>
+                                <td style="font-size: 12px; color: #cbd5e1;">${stageOrVerdict}</td>
+                                <td>
+                                    <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="window.MultiDeployPlugin.toggleAiNodeLog('${nodeId}')">
+                                        ${logBtnText}
+                                    </button>
+                                </td>
+                            </tr>
+                        `;
+
+                        if (isLogExpanded) {
+                            var logContent = (n.log || []).join('\n') || 'Лог пуст';
+                            rowsHtml += `
+                                <tr>
+                                    <td colspan="6" style="background: #090d16; padding: 8px 14px;">
+                                        <div class="md-ai-log">${logContent}</div>
+                                    </td>
+                                </tr>
+                            `;
+                        }
                     } else {
-                        inProgCount++;
-                        badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
+                        var badge = '';
+                        if (n.status === 'completed') {
+                            successCount++;
+                            badge = '<span class="md-badge md-badge-completed">✅ Завершено</span>';
+                        } else if (n.status === 'running') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-downloading">\u23f3 \u0412\u044b\u043f\u043e\u043b\u043d\u0435\u043d\u0438\u0435</span>';
+                        } else if (n.status === 'downloading') {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-downloading">🚀 Загрузка (' + (n.progress || 0) + '%)</span>';
+                        } else if (n.status === 'failed') {
+                            failCount++;
+                            badge = '<span class="md-badge md-badge-failed">❌ Ошибка</span>';
+                        } else {
+                            inProgCount++;
+                            badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
+                        }
+
+                        var speedText = n.speed ? (self.formatBytes(n.speed) + '/с') : '—';
+                        var errorOrResult = n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.exitCode !== null ? ('Код выхода: ' + n.exitCode) : '—');
+
+                        rowsHtml += `
+                            <tr>
+                                <td><strong>${n.name || nodeId}</strong></td>
+                                <td>${badge}</td>
+                                <td>
+                                    <div class="md-progress-bar-bg">
+                                        <div class="md-progress-bar-fill" style="width: ${n.progress || 0}%;"></div>
+                                    </div>
+                                    <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
+                                        ${self.formatBytes(n.bytesTransferred || 0)} / ${self.formatBytes(job.fileSize)} (${n.progress || 0}%)
+                                    </div>
+                                </td>
+                                <td style="color: #94a3b8;">${speedText}</td>
+                                <td colspan="2" style="font-size: 12px;">${errorOrResult}</td>
+                            </tr>
+                        `;
                     }
-
-                    var speedText = n.speed ? (self.formatBytes(n.speed) + '/с') : '—';
-                    var errorOrResult = n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.exitCode !== null ? ('Код выхода: ' + n.exitCode) : '—');
-
-                    rowsHtml += `
-                        <tr>
-                            <td><strong>${n.name || nodeId}</strong></td>
-                            <td>${badge}</td>
-                            <td>
-                                <div class="md-progress-bar-bg">
-                                    <div class="md-progress-bar-fill" style="width: ${n.progress || 0}%;"></div>
-                                </div>
-                                <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
-                                    ${self.formatBytes(n.bytesTransferred || 0)} / ${self.formatBytes(job.fileSize)} (${n.progress || 0}%)
-                                </div>
-                            </td>
-                            <td style="color: #94a3b8;">${speedText}</td>
-                            <td style="font-size: 12px;">${errorOrResult}</td>
-                        </tr>
-                    `;
                 }
 
                 if (tbody) tbody.innerHTML = rowsHtml;
@@ -2013,6 +3389,39 @@ module.exports = function (parent) {
                 document.getElementById('md-stat-progress').innerText = inProgCount;
                 document.getElementById('md-stat-success').innerText = successCount;
                 document.getElementById('md-stat-failed').innerText = failCount;
+
+                var retryBtn = document.getElementById('md-retry-btn');
+                var cancelBtn = document.getElementById('md-cancel-btn');
+
+                if (failCount > 0 && retryBtn) retryBtn.style.display = 'inline-block';
+                if (inProgCount === 0 && cancelBtn) cancelBtn.style.display = 'none';
+
+                var activeCounter = document.getElementById('md-active-counter');
+                if (activeCounter) activeCounter.innerText = inProgCount;
+
+                // Render AI Report Card if available
+                var reportContainer = document.getElementById('md-ai-report-container');
+                if (job.isAiAgent && reportContainer) {
+                    if (job.aiReport) {
+                        reportContainer.innerHTML = `
+                            <div class="md-ai-report-box">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                                    <h3 style="margin: 0; color: #38bdf8; font-size: 15px;">📋 Итоговый отчёт ИИ-Агента развёртывания</h3>
+                                    <button class="md-btn md-btn-secondary" style="font-size: 12px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.copyAiReportToClipboard()">
+                                        📋 Скопировать отчёт
+                                    </button>
+                                </div>
+                                <div id="md-ai-report-text" style="white-space: pre-wrap; font-family: -apple-system, sans-serif; font-size: 13px; line-height: 1.5; color: #f1f5f9;">${job.aiReport}</div>
+                            </div>
+                        `;
+                    } else if (inProgCount === 0 && !job.aiReport) {
+                        reportContainer.innerHTML = `
+                            <div class="md-ai-report-box" style="text-align: center; color: #94a3b8; font-size: 13px;">
+                                ⏳ ИИ-Агент формирует итоговый аналитический отчёт по всем узлам...
+                            </div>
+                        `;
+                    }
+                }
 
                 var retryBtn = document.getElementById('md-retry-btn');
                 var cancelBtn = document.getElementById('md-cancel-btn');

@@ -1,15 +1,16 @@
 {
   "name": "meshcentral-multideploy",
-  "version": "2.1.8",
-  "description": "MeshCentral plugin for multi-device file deployment with real-time transfer tracking",
+  "version": "2.2.0",
+  "description": "MeshCentral plugin for multi-device file deployment and silent installation with autonomous AI Agent verification, self-healing, and tagging",
   "main": "multideploy.js",
   "keywords": [
     "meshcentral",
     "meshcentral-plugin",
     "file-transfer",
     "deployment",
-    "multideploy"
+    "multideploy",
+    "ai-agent"
   ],
-  "author": "MeshCentral Community",
+  "author": "sokol549",
   "license": "Apache-2.0"
 }
