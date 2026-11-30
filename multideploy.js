@@ -2706,9 +2706,24 @@ module.exports = function (parent) {
                 });
             },
 
-            toggleAiNodeLog: function (nodeId) {
-                this.expandedLogs[nodeId] = !this.expandedLogs[nodeId];
+            escapeHtml: function (str) {
+                return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            },
+
+            toggleAiNodeLog: function (encodedNodeId) {
+                var nodeId = encodedNodeId;
+                try { nodeId = decodeURIComponent(encodedNodeId); } catch (e) {}
+                var nextState = (this.activeLogNodeId !== nodeId);
+                this.activeLogNodeId = nextState ? nodeId : null;
+                this.expandedLogs = {};
+                if (nextState) this.expandedLogs[nodeId] = true;
                 if (this.nativeJob) this.updateMonitorUI(this.nativeJob);
+                if (this.activeLogNodeId) {
+                    var viewer = document.getElementById('md-ai-log-viewer');
+                    if (viewer && typeof viewer.scrollIntoView === 'function') {
+                        viewer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+                }
             },
 
             copyAiReportToClipboard: function () {
@@ -3487,6 +3502,7 @@ module.exports = function (parent) {
                                 </tbody>
                             </table>
                         </div>
+                        <div id="md-ai-log-viewer"></div>
                         <div id="md-ai-report-container"></div>
                     </div>
                 `;
@@ -3616,42 +3632,32 @@ module.exports = function (parent) {
                             ? n.aiVerdict.summary 
                             : (n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.stageText || n.status));
 
-                        var isLogExpanded = !!self.expandedLogs[nodeId];
+                        var isLogExpanded = (self.activeLogNodeId === nodeId) || !!self.expandedLogs[nodeId];
                         var logCount = (n.log && n.log.length) || 0;
-                        var logBtnText = isLogExpanded ? 'Скрыть лог' : ('📜 Лог (' + logCount + ')');
+                        var logBtnText = isLogExpanded ? '🔽 Скрыть лог' : ('📜 Лог (' + logCount + ')');
+                        var encodedNid = encodeURIComponent(nodeId);
 
                         rowsHtml += `
                             <tr>
-                                <td><strong>${n.name || nodeId}</strong><div style="font-size: 11px; color: #64748b;">${n.ip || ''}</div></td>
+                                <td><strong>${self.escapeHtml(n.name || nodeId)}</strong><div style="font-size: 11px; color: #64748b;">${self.escapeHtml(n.ip || '')}</div></td>
                                 <td>${badge}</td>
                                 <td>
                                     <div class="md-progress-bar-bg">
                                         <div class="md-progress-bar-fill" style="width: ${n.progress || 0}%;"></div>
                                     </div>
                                     <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
-                                        ${n.stageText || ''}
+                                        ${self.escapeHtml(n.stageText || '')}
                                     </div>
                                 </td>
                                 <td style="font-size: 12px; color: #94a3b8;">Попытка ${n.attempts || 1} из ${job.maxRetries + 1}</td>
                                 <td style="font-size: 12px; color: #cbd5e1;">${stageOrVerdict}</td>
                                 <td>
-                                    <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="window.MultiDeployPlugin.toggleAiNodeLog('${nodeId}')">
+                                    <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="window.MultiDeployPlugin.toggleAiNodeLog('${encodedNid}')">
                                         ${logBtnText}
                                     </button>
                                 </td>
                             </tr>
                         `;
-
-                        if (isLogExpanded) {
-                            var logContent = (n.log || []).join('\n') || 'Лог пуст';
-                            rowsHtml += `
-                                <tr>
-                                    <td colspan="6" style="background: #090d16; padding: 8px 14px;">
-                                        <div class="md-ai-log">${logContent}</div>
-                                    </td>
-                                </tr>
-                            `;
-                        }
                     } else {
                         var badge = '';
                         if (n.status === 'completed') {
@@ -3714,6 +3720,28 @@ module.exports = function (parent) {
 
                 var activeCounter = document.getElementById('md-active-counter');
                 if (activeCounter) activeCounter.innerText = inProgCount;
+
+                // Render dedicated AI Log Viewer panel below the table
+                var logViewer = document.getElementById('md-ai-log-viewer');
+                if (logViewer) {
+                    var activeLogNode = self.activeLogNodeId && job.nodes[self.activeLogNodeId];
+                    if (job.isAiAgent && activeLogNode) {
+                        var logText = (activeLogNode.log && activeLogNode.log.length > 0)
+                            ? activeLogNode.log.map(function (l) { return self.escapeHtml(l); }).join('\n')
+                            : 'Лог пока пуст...';
+                        logViewer.innerHTML = `
+                            <div style="margin-top: 12px; background: #090d16; border: 1px solid #38bdf8; border-radius: 8px; padding: 12px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                                    <span style="font-size: 13px; font-weight: 600; color: #38bdf8;">📜 Подробный лог ИИ-Агента: ${self.escapeHtml(activeLogNode.name || self.activeLogNodeId)}</span>
+                                    <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px;" onclick="window.MultiDeployPlugin.toggleAiNodeLog('${encodeURIComponent(self.activeLogNodeId)}')">✕ Закрыть</button>
+                                </div>
+                                <div class="md-ai-log" style="max-height: 200px;">${logText}</div>
+                            </div>
+                        `;
+                    } else {
+                        logViewer.innerHTML = '';
+                    }
+                }
 
                 // Render AI Report Card if available
                 var reportContainer = document.getElementById('md-ai-report-container');
@@ -3788,8 +3816,6 @@ module.exports = function (parent) {
             },
 
             storeNativeHistory: function (job) {
-                if (job.historyStored) return;
-                job.historyStored = true;
                 var successful = 0, failed = 0;
                 for (var nodeId in job.nodes) {
                     if (job.nodes[nodeId].status === 'completed') successful++;
@@ -3797,6 +3823,7 @@ module.exports = function (parent) {
                 }
                 var entry = {
                     jobId: job.jobId,
+                    isAiAgent: !!job.isAiAgent,
                     startTime: job.startTime || Date.now(),
                     endTime: Date.now(),
                     fileName: job.files && job.files.length > 1 ? (job.files.length + ' файлов') : job.fileName,
@@ -3807,10 +3834,21 @@ module.exports = function (parent) {
                     failCount: failed,
                     status: failed === 0 ? 'completed' : (successful === 0 ? 'failed' : 'partial'),
                     destPath: job.destPath,
+                    tag: job.tag || '',
+                    selfHeal: !!job.selfHeal,
+                    maxRetries: job.maxRetries || 2,
+                    autoClean: !!job.autoClean,
+                    aiReport: job.aiReport || null,
                     nodes: JSON.parse(JSON.stringify(job.nodes))
                 };
                 var history = this.getNativeHistory();
-                history.unshift(entry);
+                var idx = -1;
+                for (var i = 0; i < history.length; i++) {
+                    if (history[i].jobId === job.jobId) { idx = i; break; }
+                }
+                if (idx >= 0) history[idx] = entry;
+                else history.unshift(entry);
+                job.historyStored = true;
                 localStorage.setItem('multideploy-native-history', JSON.stringify(history.slice(0, 100)));
             },
 
