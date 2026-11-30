@@ -1719,7 +1719,7 @@ module.exports = function (parent) {
                     <div class="md-card" style="border-left: 4px solid #10b981;">
                         <div class="md-section-title" style="color: #10b981; display: flex; justify-content: space-between; align-items: center;">
                             <span>⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</span>
-                            <button class="md-btn md-btn-ai" id="md-ai-detect-btn" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.suggestInstallParams()">
+                            <button class="md-btn md-btn-ai" id="md-ai-detect-btn" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.suggestInstallParams(null, true)">
                                 🤖 Подобрать ключи ИИ
                             </button>
                         </div>
@@ -1740,7 +1740,7 @@ module.exports = function (parent) {
                             </div>
                             <div>
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ключи тихой установки (аргументы):</label>
-                                <input type="text" id="md-ai-run-args" class="md-input" style="width: 95%;" value="/qn /norestart" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                                <input type="text" id="md-ai-run-args" class="md-input" style="width: 95%;" value="/qn /norestart" oninput="this.dataset.userEdited='1'" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             </div>
                             <div>
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Временная папка назначения на клиенте:</label>
@@ -1857,6 +1857,7 @@ module.exports = function (parent) {
             onAiPresetChange: function (val) {
                 var argsEl = document.getElementById('md-ai-run-args');
                 if (!argsEl) return;
+                delete argsEl.dataset.userEdited;
                 if (val === 'msi') argsEl.value = '/qn /norestart';
                 else if (val === 'inno') argsEl.value = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
                 else if (val === 'nsis') argsEl.value = '/S';
@@ -1912,13 +1913,14 @@ module.exports = function (parent) {
                 });
             },
 
-            suggestInstallParams: function (fileOverride) {
+            suggestInstallParams: function (fileOverride, forceOverwrite) {
                 var self = this;
                 var file = fileOverride || (self.uploadedFile && self.uploadedFile.file);
                 var statusEl = document.getElementById('md-ai-detect-status');
                 var detectBtn = document.getElementById('md-ai-detect-btn');
                 var presetEl = document.getElementById('md-ai-preset');
                 var argsEl = document.getElementById('md-ai-run-args');
+                var userEdited = argsEl && argsEl.dataset.userEdited === '1';
 
                 if (!file) {
                     if (statusEl) {
@@ -1931,11 +1933,11 @@ module.exports = function (parent) {
                 if (detectBtn) { detectBtn.disabled = true; detectBtn.innerText = '⏳ Анализ...'; }
                 if (statusEl) {
                     statusEl.style.display = 'block';
-                    statusEl.innerHTML = '🔍 Анализ файла <strong>' + file.name + '</strong> и подбор тихих ключей через ИИ...';
+                    statusEl.innerHTML = '🔍 Анализ файла <strong>' + self.escapeHtml(file.name) + '</strong> и подбор тихих ключей через ИИ...';
                 }
 
                 self.inspectLocalInstallerSignature(file).then(function (sig) {
-                    if (sig && presetEl && argsEl) {
+                    if (sig && presetEl && argsEl && (forceOverwrite || !userEdited)) {
                         presetEl.value = sig.preset;
                         argsEl.value = sig.args;
                         if (statusEl) {
@@ -1947,7 +1949,7 @@ module.exports = function (parent) {
                         messages: [
                             {
                                 role: 'system',
-                                content: 'Ты — инженер по массовому развёртыванию ПО в Windows/Linux. По имени файла, размеру и найденной сигнатуре установщика определи тип программы и точные ключи ТИХОЙ (без окон и подтверждений) установки. Отвечай строго в формате JSON без markdown: {"preset":"msi|inno|nsis|installshield|wix|7z|ps1|cmd|custom","args":"ключи запуска","programName":"название ПО","confidence":0-100,"reason":"краткое пояснение на русском","suggestedTag":"краткий_тег_без_пробелов"}'
+                                content: 'Ты — инженер по массовому развёртыванию ПО в Windows/Linux. По имени файла, размеру и найденной сигнатуре установщика определи тип программы и точные ключи ТИХОЙ (без окон и подтверждений) установки. Если точный тип .exe неизвестен, не возвращай пустую строку без причины, а предложи наиболее вероятный тихий ключ или custom. Отвечай строго в формате JSON без markdown: {"preset":"msi|inno|nsis|installshield|wix|7z|ps1|cmd|custom","args":"ключи запуска","programName":"название ПО","confidence":0-100,"reason":"краткое пояснение на русском","suggestedTag":"краткий_тег_без_пробелов"}'
                             },
                             {
                                 role: 'user',
@@ -1968,26 +1970,39 @@ module.exports = function (parent) {
                             var raw = res.data.choices[0].message.content.trim();
                             raw = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
                             var suggestion = JSON.parse(raw);
-                            if (presetEl && suggestion.preset) {
-                                var hasOpt = Array.prototype.some.call(presetEl.options, function (o) { return o.value === suggestion.preset; });
-                                presetEl.value = hasOpt ? suggestion.preset : 'custom';
+                            var suggestedArgs = (typeof suggestion.args === 'string') ? suggestion.args.trim() : '';
+
+                            // Never erase user-entered args or overwrite with empty string!
+                            var shouldApply = suggestedArgs.length > 0 && (forceOverwrite || !userEdited);
+                            if (shouldApply) {
+                                if (presetEl && suggestion.preset) {
+                                    var hasOpt = Array.prototype.some.call(presetEl.options, function (o) { return o.value === suggestion.preset; });
+                                    presetEl.value = hasOpt ? suggestion.preset : 'custom';
+                                }
+                                if (argsEl) {
+                                    argsEl.value = suggestedArgs;
+                                }
                             }
-                            if (argsEl && typeof suggestion.args === 'string') {
-                                argsEl.value = suggestion.args;
-                            }
+
                             if (statusEl) {
+                                var applyBtn = '';
+                                if (!shouldApply && suggestedArgs.length > 0) {
+                                    var safeArgsAttr = suggestedArgs.replace(/'/g, "\\'");
+                                    applyBtn = ' <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px; margin-left: 6px;" onclick="document.getElementById(\'md-ai-run-args\').value=\'' + safeArgsAttr + '\'">✏️ Применить: ' + self.escapeHtml(suggestedArgs) + '</button>';
+                                }
                                 var tagBtn = '';
                                 if (suggestion.suggestedTag) {
                                     var safeTag = String(suggestion.suggestedTag).replace(/'/g, '');
-                                    tagBtn = ' <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px; margin-left: 8px;" onclick="document.getElementById(\'md-ai-tag\').value=\'' + safeTag + '\'">🏷️ Подставить тег: ' + safeTag + '</button>';
+                                    tagBtn = ' <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px; margin-left: 6px;" onclick="document.getElementById(\'md-ai-tag\').value=\'' + safeTag + '\'">🏷️ Тег: ' + self.escapeHtml(safeTag) + '</button>';
                                 }
-                                statusEl.innerHTML = '🤖 <strong>ИИ-подбор (' + (suggestion.programName || file.name) + '):</strong> <code>' + (suggestion.args || 'без аргументов') + '</code> — ' + (suggestion.reason || '') + ' (уверенность ' + (suggestion.confidence || 90) + '%).' + tagBtn;
+                                var argsLabel = suggestedArgs ? ('<code>' + self.escapeHtml(suggestedArgs) + '</code>') : '<em>не определены (оставлены ваши ключи)</em>';
+                                statusEl.innerHTML = '🤖 <strong>ИИ-подбор (' + self.escapeHtml(suggestion.programName || file.name) + '):</strong> ' + argsLabel + ' — ' + self.escapeHtml(suggestion.reason || '') + ' (' + (suggestion.confidence || 90) + '%).' + applyBtn + tagBtn;
                             }
                         } else if (statusEl) {
                             if (sig) {
                                 statusEl.innerHTML = '🔍 Автоопределено по файлу: <strong>' + sig.hint + '</strong> (<code>' + sig.args + '</code>).';
                             } else {
-                                statusEl.innerHTML = '⚠️ Не удалось получить ответ от ИИ (' + ((res && res.error) || 'проверьте ключ во вкладке Настройки ИИ') + '). Выберите шаблон вручную.';
+                                statusEl.innerHTML = '⚠️ Не удалось получить ответ от ИИ (' + ((res && res.error) || 'проверьте ключ во вкладке Настройки ИИ') + '). Используются ваши текущие ключи.';
                             }
                         }
                     });
