@@ -903,6 +903,176 @@ module.exports = function (parent) {
         if (allDone) finalizeJob(job);
     }
 
+    function getSafeSettingsObj() {
+        var copy = Object.assign({}, pluginSettings);
+        copy.aiApiKey = copy.aiApiKey ? ('***' + copy.aiApiKey.slice(-4)) : '';
+        return copy;
+    }
+
+    function callAiHttp(opts, cb) {
+        try {
+            var baseUrl = (opts.aiBaseUrl || pluginSettings.aiBaseUrl || 'https://ai.starimg.ru/v1').replace(/\/+$/, '');
+            var rawKey = (typeof opts.aiApiKey === 'string' && opts.aiApiKey.indexOf('***') !== 0) ? opts.aiApiKey : '';
+            var apiKey = rawKey || pluginSettings.aiApiKey || '';
+            var model = opts.model || pluginSettings.aiModel || 'gpt-6.2-sol';
+            var payload = JSON.stringify({
+                model: model,
+                messages: opts.messages || [],
+                temperature: opts.temperature !== undefined ? opts.temperature : 0.1,
+                max_tokens: opts.max_tokens || 2048
+            });
+            var urlObj = new URL(baseUrl + '/chat/completions');
+            var isHttps = urlObj.protocol === 'https:';
+            var httpMod = isHttps ? https : http;
+            var startTime = Date.now();
+            var req = httpMod.request({
+                hostname: urlObj.hostname,
+                port: urlObj.port || (isHttps ? 443 : 80),
+                path: urlObj.pathname + (urlObj.search || ''),
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + apiKey,
+                    'Content-Length': Buffer.byteLength(payload)
+                },
+                timeout: opts.timeoutMs || ((pluginSettings.aiVerificationTimeout || 180) * 1000)
+            }, function (res) {
+                var body = '';
+                res.on('data', function (d) { body += d; });
+                res.on('end', function () {
+                    var latency = Date.now() - startTime;
+                    try {
+                        var parsed = JSON.parse(body);
+                        if (res.statusCode >= 200 && res.statusCode < 300) {
+                            cb(null, { ok: true, statusCode: res.statusCode, latencyMs: latency, model: model, data: parsed });
+                        } else {
+                            var msg = (parsed && parsed.error && parsed.error.message) ? parsed.error.message : ('HTTP ' + res.statusCode);
+                            cb(null, { ok: false, statusCode: res.statusCode, latencyMs: latency, error: msg, raw: parsed });
+                        }
+                    } catch (pe) {
+                        cb(null, { ok: false, statusCode: res.statusCode, latencyMs: latency, error: 'Ошибка парсинга ответа ИИ: ' + pe.message, raw: body });
+                    }
+                });
+            });
+            req.on('error', function (err) {
+                cb(null, { ok: false, statusCode: 502, error: 'Ошибка соединения с сервером ИИ: ' + err.message });
+            });
+            req.on('timeout', function () {
+                req.destroy();
+                cb(null, { ok: false, statusCode: 504, error: 'Превышено время ожидания ответа ИИ' });
+            });
+            req.write(payload);
+            req.end();
+        } catch (e) {
+            cb(null, { ok: false, statusCode: 500, error: e.message });
+        }
+    }
+
+    function addNodeTagToDb(nodeId, tag, cb) {
+        var tagTrimmed = (tag || '').trim();
+        if (!nodeId || !tagTrimmed) {
+            return cb({ ok: false, statusCode: 400, error: 'nodeId и tag обязательны' });
+        }
+        if (obj.meshServer && obj.meshServer.db && typeof obj.meshServer.db.Get === 'function' && typeof obj.meshServer.db.Set === 'function') {
+            obj.meshServer.db.Get(nodeId, function (err, nodes) {
+                if (err || !nodes || nodes.length === 0) {
+                    return cb({ ok: false, error: 'Компьютер не найден в базе данных MeshCentral' });
+                }
+                var node = nodes[0];
+                node.tags = node.tags || [];
+                if (node.tags.indexOf(tagTrimmed) === -1) {
+                    node.tags.push(tagTrimmed);
+                    obj.meshServer.db.Set(node);
+                    if (typeof obj.meshServer.DispatchEvent === 'function') {
+                        obj.meshServer.DispatchEvent(['*', node.meshid], {
+                            etype: 'node',
+                            action: 'changenode',
+                            nodeid: node._id,
+                            node: node
+                        });
+                    }
+                }
+                return cb({ ok: true, tags: node.tags, added: true });
+            });
+        } else {
+            return cb({ ok: true, simulated: true, tags: [tagTrimmed] });
+        }
+    }
+
+    function sendToClient(client, data) {
+        if (!client) return;
+        var payload = Object.assign({
+            action: 'plugin',
+            plugin: 'multideploy',
+            method: 'onMultiDeployMessage'
+        }, data);
+        try {
+            if (client.ws && typeof client.ws.send === 'function') {
+                client.ws.send(JSON.stringify(payload));
+            } else if (typeof client.send === 'function') {
+                client.send(JSON.stringify(payload));
+            }
+        } catch (e) {
+            console.log('[MultiDeploy] sendToClient error:', e.message);
+        }
+    }
+
+    // WebSocket RPC handler (works reliably even after hot plugin upgrades without server restart)
+    obj.serveraction = function (cmd, client) {
+        if (!client || !client.user) return;
+        var action = cmd && cmd.pluginaction;
+        var requestId = cmd && cmd.requestId;
+
+        if (action === 'getSettings') {
+            return sendToClient(client, { requestId: requestId, ok: true, settings: getSafeSettingsObj() });
+        }
+
+        if (action === 'saveSettings') {
+            var s = Object.assign({}, cmd.settings || {});
+            if (typeof s.aiApiKey === 'string' && s.aiApiKey.indexOf('***') === 0) {
+                delete s.aiApiKey;
+            }
+            saveSettings(s);
+            return sendToClient(client, { requestId: requestId, ok: true, settings: getSafeSettingsObj() });
+        }
+
+        if (action === 'aiTest') {
+            return callAiHttp({
+                aiBaseUrl: cmd.aiBaseUrl,
+                aiApiKey: cmd.aiApiKey,
+                model: cmd.aiModel,
+                messages: [{ role: 'user', content: 'Ответь одним словом: РАБОТАЕТ' }],
+                temperature: 0.1,
+                max_tokens: 30,
+                timeoutMs: 15000
+            }, function (_err, result) {
+                if (result.ok) {
+                    var reply = (result.data && result.data.choices && result.data.choices[0] && result.data.choices[0].message && result.data.choices[0].message.content) || 'РАБОТАЕТ';
+                    sendToClient(client, { requestId: requestId, ok: true, latencyMs: result.latencyMs, reply: reply.trim(), model: result.model });
+                } else {
+                    sendToClient(client, { requestId: requestId, ok: false, latencyMs: result.latencyMs, error: result.error });
+                }
+            });
+        }
+
+        if (action === 'aiChat') {
+            return callAiHttp({
+                model: cmd.model,
+                messages: cmd.messages || [],
+                temperature: cmd.temperature,
+                max_tokens: cmd.max_tokens
+            }, function (_err, result) {
+                sendToClient(client, Object.assign({ requestId: requestId }, result));
+            });
+        }
+
+        if (action === 'addTag') {
+            return addNodeTagToDb(cmd.nodeId, cmd.tag, function (result) {
+                sendToClient(client, Object.assign({ requestId: requestId }, result));
+            });
+        }
+    };
+
     // Admin request handler
     obj.handleAdminReq = function (req, res, user) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -913,7 +1083,8 @@ module.exports = function (parent) {
     obj.exports = [
         'onWebUIStartupEnd',
         'registerPluginTab',
-        'onDeviceRefreshEnd'
+        'onDeviceRefreshEnd',
+        'onMultiDeployMessage'
     ];
 
     // ==========================================
@@ -1203,6 +1374,49 @@ module.exports = function (parent) {
             nodeLoadError: null,
             expandedLogs: {},
             pluginSettings: null,
+            pendingRequests: {},
+
+            sendServerAction: function (pluginaction, data) {
+                var self = this;
+                return new Promise(function (resolve, reject) {
+                    var reqId = 'md_' + Math.random().toString(36).substring(2, 10) + '_' + Date.now();
+                    var timer = setTimeout(function () {
+                        delete self.pendingRequests[reqId];
+                        reject(new Error('Таймаут ответа сервера MeshCentral (60 сек)'));
+                    }, 60000);
+                    self.pendingRequests[reqId] = { resolve: resolve, reject: reject, timer: timer };
+                    var payload = Object.assign({
+                        action: 'plugin',
+                        plugin: 'multideploy',
+                        pluginaction: pluginaction,
+                        requestId: reqId
+                    }, data || {});
+                    try {
+                        var ms = (typeof meshserver !== 'undefined' && meshserver) ? meshserver : window.meshserver;
+                        if (ms && typeof ms.send === 'function') {
+                            ms.send(payload);
+                        } else {
+                            clearTimeout(timer);
+                            delete self.pendingRequests[reqId];
+                            reject(new Error('WebSocket соединение meshserver недоступно'));
+                        }
+                    } catch (e) {
+                        clearTimeout(timer);
+                        delete self.pendingRequests[reqId];
+                        reject(e);
+                    }
+                });
+            },
+
+            receiveServerAction: function (message) {
+                if (!message || !message.requestId) return;
+                var p = this.pendingRequests[message.requestId];
+                if (p) {
+                    delete this.pendingRequests[message.requestId];
+                    clearTimeout(p.timer);
+                    p.resolve(message);
+                }
+            },
 
             // Read nodes directly from MeshCentral frontend in-memory state
             getNodesFromBrowser: function () {
@@ -1688,8 +1902,7 @@ module.exports = function (parent) {
                     </div>
                 `;
 
-                fetch('/plugin/multideploy/api/settings')
-                    .then(function (r) { return r.json(); })
+                self.sendServerAction('getSettings')
                     .then(function (data) {
                         var cfg = (data && data.settings) || {
                             aiBaseUrl: 'https://ai.starimg.ru/v1',
@@ -1758,6 +1971,7 @@ module.exports = function (parent) {
             },
 
             testAiConnection: function () {
+                var self = this;
                 var testBtn = document.getElementById('md-cfg-test-btn');
                 var statusBox = document.getElementById('md-cfg-status-box');
                 if (testBtn) { testBtn.disabled = true; testBtn.innerText = 'Проверка...'; }
@@ -1769,12 +1983,7 @@ module.exports = function (parent) {
                     aiModel: document.getElementById('md-cfg-model').value.trim()
                 };
 
-                fetch('/plugin/multideploy/api/ai-test', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                })
-                .then(function (r) { return r.json(); })
+                self.sendServerAction('aiTest', payload)
                 .then(function (res) {
                     if (testBtn) { testBtn.disabled = false; testBtn.innerText = '🧪 Проверить подключение к ИИ'; }
                     if (!statusBox) return;
@@ -1806,6 +2015,7 @@ module.exports = function (parent) {
             },
 
             saveAiSettings: function () {
+                var self = this;
                 var saveBtn = document.getElementById('md-cfg-save-btn');
                 var statusBox = document.getElementById('md-cfg-status-box');
                 if (saveBtn) { saveBtn.disabled = true; saveBtn.innerText = 'Сохранение...'; }
@@ -1818,12 +2028,7 @@ module.exports = function (parent) {
                     aiMaxRetries: parseInt(document.getElementById('md-cfg-retries').value) || 2
                 };
 
-                fetch('/plugin/multideploy/api/settings', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(newCfg)
-                })
-                .then(function (r) { return r.json(); })
+                self.sendServerAction('saveSettings', { settings: newCfg })
                 .then(function (res) {
                     if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '💾 Сохранить настройки'; }
                     if (!statusBox) return;
@@ -2107,12 +2312,7 @@ module.exports = function (parent) {
                     node.stageText = '🏷️ Добавление тега [' + tagVal + '] в MeshCentral...';
                     self.updateMonitorUI(job);
                     p = p.then(function () {
-                        return fetch('/plugin/multideploy/api/add-tag', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ nodeId: nodeId, tag: tagVal })
-                        })
-                        .then(function (r) { return r.json(); })
+                        return self.sendServerAction('addTag', { nodeId: nodeId, tag: tagVal })
                         .then(function (res) {
                             if (res.ok) {
                                 node.tagAdded = true;
@@ -2265,12 +2465,7 @@ module.exports = function (parent) {
                     temperature: 0.1
                 };
 
-                return fetch('/plugin/multideploy/api/ai-chat', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                })
-                .then(function (r) { return r.json(); })
+                return this.sendServerAction('aiChat', payload)
                 .then(function (res) {
                     if (res.ok && res.data && res.data.choices && res.data.choices[0]) {
                         var text = res.data.choices[0].message.content.trim();
@@ -2372,12 +2567,7 @@ module.exports = function (parent) {
                     temperature: 0.2
                 };
 
-                fetch('/plugin/multideploy/api/ai-chat', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                })
-                .then(function (r) { return r.json(); })
+                self.sendServerAction('aiChat', payload)
                 .then(function (res) {
                     if (res.ok && res.data && res.data.choices && res.data.choices[0]) {
                         job.aiReport = res.data.choices[0].message.content.trim();
@@ -3612,6 +3802,13 @@ module.exports = function (parent) {
                 </button>
             </div>
         `;
+    };
+
+    obj.onMultiDeployMessage = function (srv, message) {
+        var m = message || srv;
+        if (window.MultiDeployPlugin && typeof window.MultiDeployPlugin.receiveServerAction === 'function') {
+            window.MultiDeployPlugin.receiveServerAction(m);
+        }
     };
 
     return obj;

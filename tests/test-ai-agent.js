@@ -225,6 +225,32 @@ async function runTests() {
         console.log('✅ Graceful error returned without API key: ' + aiTestRes.body.error);
     }
 
+    // 6. Test WebSocket RPC (obj.serveraction)
+    console.log('\n[Test 6] Testing WebSocket RPC (obj.serveraction)...');
+    let wsSent = [];
+    const mockClient = {
+        user: { _id: 'user//admin', siteadmin: -1 },
+        ws: {
+            send: function (str) { wsSent.push(JSON.parse(str)); }
+        }
+    };
+    plugin.serveraction({ pluginaction: 'getSettings', requestId: 'req_1' }, mockClient);
+    assert.strictEqual(wsSent.length, 1);
+    assert.strictEqual(wsSent[0].method, 'onMultiDeployMessage');
+    assert.strictEqual(wsSent[0].requestId, 'req_1');
+    assert.strictEqual(wsSent[0].ok, true);
+    assert.strictEqual(wsSent[0].settings.aiModel, 'gpt-6.2-sol');
+    if (wsSent[0].settings.aiApiKey) {
+        assert(wsSent[0].settings.aiApiKey.startsWith('***'), 'API key should be masked in getSettings');
+    }
+
+    plugin.serveraction({ pluginaction: 'addTag', requestId: 'req_2', nodeId: 'node//pharmacy_02', tag: 'WS_TAG_OK' }, mockClient);
+    assert.strictEqual(wsSent.length, 2);
+    assert.strictEqual(wsSent[1].requestId, 'req_2');
+    assert.strictEqual(wsSent[1].ok, true);
+    assert(testNodesDb['node//pharmacy_02'].tags.includes('WS_TAG_OK'));
+    console.log('✅ WebSocket RPC (getSettings with masking & addTag) passed');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });
