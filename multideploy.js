@@ -2484,20 +2484,28 @@ module.exports = function (parent) {
                 var marker = 'MULTIDEPLOY_PROBE_' + token + '_';
                 var command;
 
+                var rawTokens = searchBase.split(/[^a-zA-Z0-9\u0400-\u04FF]+/).filter(function (t) {
+                    return t.length >= 3 && ['setup', 'install', 'installer', 'x64', 'x86', 'win32', 'win64', 'exe', 'msi'].indexOf(t.toLowerCase()) === -1;
+                });
+                if (rawTokens.length === 0) rawTokens = [searchBase];
+                var psTokensArray = '@(' + rawTokens.map(function (t) { return "'" + t.replace(/'/g, "''") + "'"; }).join(',') + ')';
+
                 if (target.isWindows) {
                     var script = [
                         "$ErrorActionPreference = 'SilentlyContinue';",
                         "$ProgressPreference = 'SilentlyContinue';",
                         "$target = '" + target.fullPath.replace(/'/g, "''") + "';",
-                        "$search = '" + searchBase.replace(/'/g, "''") + "';",
+                        "$tokens = " + psTokensArray + ";",
+                        "$today = (Get-Date).ToString('yyyyMMdd');",
+                        "$since = (Get-Date).AddMinutes(-10);",
                         "$res = @{ exitCode = " + (lastExitCode !== null ? lastExitCode : 0) + "; fileExists = (Test-Path $target); fileSize = 0; installed = @(); installerProcs = @(); recentEvents = @() };",
                         "if ($res.fileExists) { try { $res.fileSize = (Get-Item $target).Length } catch {} };",
                         "$p = Get-Process -Name msiexec, setup, installer, is_setup -ErrorAction SilentlyContinue | Select-Object -Property Id, ProcessName;",
                         "if ($p) { $res.installerProcs = @($p | ForEach-Object { @{ id = $_.Id; name = $_.ProcessName } }) };",
                         "$reg = @('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');",
-                        "$matched = Get-ItemProperty $reg -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and ($_.DisplayName -like ('*' + $search + '*') -or $_.Publisher -like ('*' + $search + '*')) } | Select-Object -Property DisplayName, DisplayVersion, Publisher, InstallDate -First 5;",
-                        "if ($matched) { $res.installed = @($matched | ForEach-Object { @{ name = $_.DisplayName; version = $_.DisplayVersion; publisher = $_.Publisher; date = $_.InstallDate } }) };",
-                        "$ev = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MsiInstaller'} -MaxEvents 5 -ErrorAction SilentlyContinue | Select-Object -Property Id, Message;",
+                        "$matched = Get-ItemProperty $reg -ErrorAction SilentlyContinue | Where-Object { if (-not $_.DisplayName) { return $false }; if ($_.InstallDate -eq $today) { return $true }; foreach ($t in $tokens) { if ($_.DisplayName -like ('*' + $t + '*') -or $_.Publisher -like ('*' + $t + '*') -or $_.InstallLocation -like ('*' + $t + '*')) { return $true } }; return $false } | Select-Object -Property DisplayName, DisplayVersion, Publisher, InstallDate, InstallLocation -First 15;",
+                        "if ($matched) { $res.installed = @($matched | ForEach-Object { @{ name = $_.DisplayName; version = $_.DisplayVersion; publisher = $_.Publisher; date = $_.InstallDate; location = $_.InstallLocation } }) };",
+                        "$ev = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MsiInstaller'; StartTime=$since} -MaxEvents 5 -ErrorAction SilentlyContinue | Select-Object -Property Id, Message;",
                         "if ($ev) { $res.recentEvents = @($ev | ForEach-Object { @{ id = $_.Id; message = if ($_.Message.Length -gt 200) { $_.Message.Substring(0, 200) } else { $_.Message } } }) };",
                         "$json = $res | ConvertTo-Json -Compress -Depth 4;",
                         "Write-Output ('" + marker + "' + $json + '_PROBE_END')"
@@ -2573,7 +2581,7 @@ module.exports = function (parent) {
                     messages: [
                         {
                             role: 'system',
-                            content: 'Ты — автономный ИИ-инженер MeshCentral для аптечной сети. Проанализируй данные телеметрии установки ПО на удаленный компьютер и определи, прошла ли установка успешно. Отвечай строго в формате JSON без markdown блоков: {"installed": true/false, "confidence": 0-100, "summary": "краткое понятное резюме на русском", "retry_needed": true/false, "action": "none" | "kill_and_retry" | "manual", "remediation": "описание действия или команда"}'
+                            content: 'Ты — автономный ИИ-инженер MeshCentral для аптечной сети. Проанализируй данные телеметрии установки ПО на удаленный компьютер и определи, прошла ли установка успешно. Учитывай: 1) Установщики .exe (Inno Setup, NSIS и др.) НЕ создают событий MsiInstaller — их отсутствие является нормой. 2) Название программы в реестре Uninstall (installed) может отличаться от имени файла (например, dahua_monitor.exe -> Dahua Zabbix Monitor) — ориентируйся на совпадение ключевых слов, пути установки или сегодняшнюю дату InstallDate при exitCode=0 (или 3010). Отвечай строго в формате JSON без markdown блоков: {"installed": true/false, "confidence": 0-100, "summary": "краткое понятное резюме на русском", "retry_needed": true/false, "action": "none" | "kill_and_retry" | "manual", "remediation": "описание действия или команда"}'
                         },
                         {
                             role: 'user',
