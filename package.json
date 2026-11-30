@@ -1,6 +1,6 @@
 {
   "name": "meshcentral-multideploy",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "MeshCentral plugin for multi-device file deployment and silent installation with autonomous AI Agent verification, self-healing, and tagging",
   "main": "multideploy.js",
   "keywords": [

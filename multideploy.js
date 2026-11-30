@@ -1717,7 +1717,12 @@ module.exports = function (parent) {
                     </div>
 
                     <div class="md-card" style="border-left: 4px solid #10b981;">
-                        <div class="md-section-title" style="color: #10b981;">⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</div>
+                        <div class="md-section-title" style="color: #10b981; display: flex; justify-content: space-between; align-items: center;">
+                            <span>⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</span>
+                            <button class="md-btn md-btn-ai" id="md-ai-detect-btn" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.suggestInstallParams()">
+                                🤖 Подобрать ключи ИИ
+                            </button>
+                        </div>
                         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
                             <div>
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Шаблон тихой установки:</label>
@@ -1726,6 +1731,8 @@ module.exports = function (parent) {
                                     <option value="inno">Inno Setup (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART)</option>
                                     <option value="nsis">NSIS (/S)</option>
                                     <option value="installshield">InstallShield (/s /v&quot;/qn&quot;)</option>
+                                    <option value="wix">WiX / Microsoft (/quiet /norestart)</option>
+                                    <option value="7z">7-Zip SFX (-y)</option>
                                     <option value="ps1">PowerShell скрипт (-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden)</option>
                                     <option value="cmd">Batch / CMD скрипт (/C)</option>
                                     <option value="custom">Пользовательские параметры...</option>
@@ -1750,6 +1757,7 @@ module.exports = function (parent) {
                                 </select>
                             </div>
                         </div>
+                        <div id="md-ai-detect-status" style="display: none; font-size: 12px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; color: #cbd5e1;"></div>
                     </div>
 
                     <div class="md-card" style="border-left: 4px solid #f59e0b;">
@@ -1853,9 +1861,139 @@ module.exports = function (parent) {
                 else if (val === 'inno') argsEl.value = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
                 else if (val === 'nsis') argsEl.value = '/S';
                 else if (val === 'installshield') argsEl.value = '/s /v"/qn"';
+                else if (val === 'wix') argsEl.value = '/quiet /norestart';
+                else if (val === '7z') argsEl.value = '-y';
                 else if (val === 'ps1') argsEl.value = '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden';
                 else if (val === 'cmd') argsEl.value = '/C';
                 else if (val === 'custom') argsEl.value = '';
+            },
+
+            inspectLocalInstallerSignature: function (file) {
+                return new Promise(function (resolve) {
+                    var lower = (file.name || '').toLowerCase();
+                    if (lower.endsWith('.msi')) return resolve({ preset: 'msi', args: '/qn /norestart', hint: 'Windows Installer (.msi)' });
+                    if (lower.endsWith('.ps1')) return resolve({ preset: 'ps1', args: '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden', hint: 'PowerShell скрипт (.ps1)' });
+                    if (lower.endsWith('.bat') || lower.endsWith('.cmd')) return resolve({ preset: 'cmd', args: '/C', hint: 'Пакетный файл (.bat/.cmd)' });
+
+                    if (!file.slice || typeof FileReader === 'undefined') return resolve(null);
+
+                    var chunk = file.slice(0, Math.min(file.size, 262144));
+                    var reader = new FileReader();
+                    reader.onerror = function () { resolve(null); };
+                    reader.onload = function () {
+                        try {
+                            var bytes = new Uint8Array(reader.result);
+                            var text = '';
+                            for (var i = 0; i < bytes.length; i++) {
+                                var b = bytes[i];
+                                if (b >= 32 && b <= 126) text += String.fromCharCode(b);
+                                else if (b === 0) continue;
+                                else text += ' ';
+                            }
+                            if (/Inno\s*Setup/i.test(text) || /InnoSetupVersion/i.test(text)) {
+                                return resolve({ preset: 'inno', args: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', hint: 'Обнаружена сигнатура Inno Setup' });
+                            }
+                            if (/Nullsoft/i.test(text) || /NSIS\s*Error/i.test(text)) {
+                                return resolve({ preset: 'nsis', args: '/S', hint: 'Обнаружена сигнатура NSIS (Nullsoft)' });
+                            }
+                            if (/InstallShield/i.test(text)) {
+                                return resolve({ preset: 'installshield', args: '/s /v"/qn"', hint: 'Обнаружена сигнатура InstallShield' });
+                            }
+                            if (/WiX\s*Toolset/i.test(text) || /\.wixburn/i.test(text)) {
+                                return resolve({ preset: 'wix', args: '/quiet /norestart', hint: 'Обнаружена сигнатура WiX Burn' });
+                            }
+                            if (/7zS\.sfx/i.test(text) || /7-Zip\s*SFX/i.test(text)) {
+                                return resolve({ preset: '7z', args: '-y', hint: 'Обнаружен самораспаковывающийся архив 7-Zip' });
+                            }
+                        } catch (e) {}
+                        resolve(null);
+                    };
+                    reader.readAsArrayBuffer(chunk);
+                });
+            },
+
+            suggestInstallParams: function (fileOverride) {
+                var self = this;
+                var file = fileOverride || (self.uploadedFile && self.uploadedFile.file);
+                var statusEl = document.getElementById('md-ai-detect-status');
+                var detectBtn = document.getElementById('md-ai-detect-btn');
+                var presetEl = document.getElementById('md-ai-preset');
+                var argsEl = document.getElementById('md-ai-run-args');
+
+                if (!file) {
+                    if (statusEl) {
+                        statusEl.style.display = 'block';
+                        statusEl.innerHTML = '⚠️ Сначала выберите установочный файл в блоке 2.';
+                    }
+                    return;
+                }
+
+                if (detectBtn) { detectBtn.disabled = true; detectBtn.innerText = '⏳ Анализ...'; }
+                if (statusEl) {
+                    statusEl.style.display = 'block';
+                    statusEl.innerHTML = '🔍 Анализ файла <strong>' + file.name + '</strong> и подбор тихих ключей через ИИ...';
+                }
+
+                self.inspectLocalInstallerSignature(file).then(function (sig) {
+                    if (sig && presetEl && argsEl) {
+                        presetEl.value = sig.preset;
+                        argsEl.value = sig.args;
+                        if (statusEl) {
+                            statusEl.innerHTML = '🔍 Предварительно определено: <strong>' + sig.hint + '</strong> (<code>' + sig.args + '</code>). Уточнение у ИИ...';
+                        }
+                    }
+
+                    var payload = {
+                        messages: [
+                            {
+                                role: 'system',
+                                content: 'Ты — инженер по массовому развёртыванию ПО в Windows/Linux. По имени файла, размеру и найденной сигнатуре установщика определи тип программы и точные ключи ТИХОЙ (без окон и подтверждений) установки. Отвечай строго в формате JSON без markdown: {"preset":"msi|inno|nsis|installshield|wix|7z|ps1|cmd|custom","args":"ключи запуска","programName":"название ПО","confidence":0-100,"reason":"краткое пояснение на русском","suggestedTag":"краткий_тег_без_пробелов"}'
+                            },
+                            {
+                                role: 'user',
+                                content: JSON.stringify({
+                                    fileName: file.name,
+                                    fileSizeBytes: file.size,
+                                    detectedSignature: sig ? sig.hint : 'не определена по заголовку'
+                                })
+                            }
+                        ],
+                        temperature: 0.1,
+                        max_tokens: 400
+                    };
+
+                    return self.sendServerAction('aiChat', payload).then(function (res) {
+                        if (detectBtn) { detectBtn.disabled = false; detectBtn.innerText = '🤖 Подобрать ключи ИИ'; }
+                        if (res && res.ok && res.data && res.data.choices && res.data.choices[0]) {
+                            var raw = res.data.choices[0].message.content.trim();
+                            raw = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+                            var suggestion = JSON.parse(raw);
+                            if (presetEl && suggestion.preset) {
+                                var hasOpt = Array.prototype.some.call(presetEl.options, function (o) { return o.value === suggestion.preset; });
+                                presetEl.value = hasOpt ? suggestion.preset : 'custom';
+                            }
+                            if (argsEl && typeof suggestion.args === 'string') {
+                                argsEl.value = suggestion.args;
+                            }
+                            if (statusEl) {
+                                var tagBtn = '';
+                                if (suggestion.suggestedTag) {
+                                    var safeTag = String(suggestion.suggestedTag).replace(/'/g, '');
+                                    tagBtn = ' <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px; margin-left: 8px;" onclick="document.getElementById(\'md-ai-tag\').value=\'' + safeTag + '\'">🏷️ Подставить тег: ' + safeTag + '</button>';
+                                }
+                                statusEl.innerHTML = '🤖 <strong>ИИ-подбор (' + (suggestion.programName || file.name) + '):</strong> <code>' + (suggestion.args || 'без аргументов') + '</code> — ' + (suggestion.reason || '') + ' (уверенность ' + (suggestion.confidence || 90) + '%).' + tagBtn;
+                            }
+                        } else if (statusEl) {
+                            if (sig) {
+                                statusEl.innerHTML = '🔍 Автоопределено по файлу: <strong>' + sig.hint + '</strong> (<code>' + sig.args + '</code>).';
+                            } else {
+                                statusEl.innerHTML = '⚠️ Не удалось получить ответ от ИИ (' + ((res && res.error) || 'проверьте ключ во вкладке Настройки ИИ') + '). Выберите шаблон вручную.';
+                            }
+                        }
+                    });
+                }).catch(function () {
+                    if (detectBtn) { detectBtn.disabled = false; detectBtn.innerText = '🤖 Подобрать ключи ИИ'; }
+                });
             },
 
             handleAiFileSelect: function (files) {
@@ -1870,24 +2008,11 @@ module.exports = function (parent) {
                     infoEl.innerHTML = `
                         <div style="font-size: 20px; color: #34d399; margin-bottom: 4px;">✅ Файл готов к установке</div>
                         <div style="font-weight: 600; font-size: 14px;">${file.name} (${self.formatBytes(file.size)})</div>
-                        <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">ИИ-Агент проверит установку после передачи.</div>
+                        <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">ИИ-Агент автоматически подбирает параметры тихой установки...</div>
                     `;
                 }
 
-                var lower = file.name.toLowerCase();
-                var presetEl = document.getElementById('md-ai-preset');
-                if (presetEl) {
-                    if (lower.endsWith('.msi')) {
-                        presetEl.value = 'msi';
-                        self.onAiPresetChange('msi');
-                    } else if (lower.endsWith('.ps1')) {
-                        presetEl.value = 'ps1';
-                        self.onAiPresetChange('ps1');
-                    } else if (lower.endsWith('.bat') || lower.endsWith('.cmd')) {
-                        presetEl.value = 'cmd';
-                        self.onAiPresetChange('cmd');
-                    }
-                }
+                self.suggestInstallParams(file);
             },
 
             renderSettingsTab: function () {
@@ -2714,7 +2839,8 @@ module.exports = function (parent) {
                 dropzone.addEventListener('drop', function (e) {
                     var dt = e.dataTransfer;
                     if (dt && dt.files && dt.files.length) {
-                        self.handleFileSelect(dt.files);
+                        if (self.currentTab === 'ai') self.handleAiFileSelect(dt.files);
+                        else self.handleFileSelect(dt.files);
                     }
                 });
             },
