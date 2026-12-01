@@ -251,6 +251,87 @@ async function runTests() {
     assert(testNodesDb['node//pharmacy_02'].tags.includes('WS_TAG_OK'));
     console.log('✅ WebSocket RPC (getSettings with masking & addTag) passed');
 
+    // 7. Test PowerShell Install Wrapper, UTF-16LE Base64 Cyrillic encoding, RESULT_JSON parser, and retry args
+    console.log('\n[Test 7] Testing PowerShell wrapper, UTF-16LE Base64 Cyrillic encoding, and RESULT_JSON parser...');
+    const { execFileSync } = require('child_process');
+    global.window = global;
+    global.btoa = function (bin) { return Buffer.from(bin, 'binary').toString('base64'); };
+    global.document = {
+        head: { appendChild: function () {} },
+        body: { appendChild: function () {} },
+        createElement: function () { return { style: {}, head: {}, appendChild: function () {} }; },
+        getElementById: function () { return null; },
+        querySelector: function () { return null; }
+    };
+    const origSetInterval = global.setInterval;
+    global.setInterval = function () { return 0; };
+    plugin.onWebUIStartupEnd();
+    global.setInterval = origSetInterval;
+
+    const ui = global.window.MultiDeployPlugin;
+    assert(ui && typeof ui.buildWindowsInstallWrapperScript === 'function', 'buildWindowsInstallWrapperScript missing');
+    assert(typeof ui.encodePowerShellUtf16LE === 'function', 'encodePowerShellUtf16LE missing');
+    assert(typeof ui.parseWrapperResultJson === 'function', 'parseWrapperResultJson missing');
+
+    // Verify UTF-16LE Base64 encoding preserves Cyrillic & special characters through real powershell.exe
+    const cyrillicTestName = 'Аптека №1 — "Тест" & (1С:Предприятие) ёЁ';
+    const psEchoScript = [
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+        "$obj = [ordered]@{ status = 'installed'; installed = $true; exit_code = 0; app_name = '" + cyrillicTestName.replace(/'/g, "''") + "'; app_version = '8.3.25'; file_verified = $true; log_tail = $null };",
+        "Write-Output 'NOISY_INSTALLER_LINE_1';",
+        "Write-Output ('RESULT_JSON:' + ($obj | ConvertTo-Json -Compress))"
+    ].join('\n');
+
+    const encodedEcho = ui.encodePowerShellUtf16LE(psEchoScript);
+    assert.strictEqual(Buffer.from(encodedEcho, 'base64').toString('utf16le'), psEchoScript, 'UTF-16LE roundtrip mismatch');
+
+    const psStdout = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedEcho
+    ], { encoding: 'utf8', timeout: 15000 });
+
+    const parsedCyrillic = ui.parseWrapperResultJson(psStdout);
+    assert(parsedCyrillic, 'Failed to parse RESULT_JSON from real PowerShell output');
+    assert.strictEqual(parsedCyrillic.status, 'installed');
+    assert.strictEqual(parsedCyrillic.installed, true);
+    assert.strictEqual(parsedCyrillic.exit_code, 0);
+    assert.strictEqual(parsedCyrillic.app_name, cyrillicTestName, 'Cyrillic/special chars corrupted in UTF-16LE -> UTF-8 pipeline');
+    assert.strictEqual(parsedCyrillic.file_verified, true);
+    console.log('✅ Real powershell.exe -EncodedCommand UTF-16LE -> UTF-8 Cyrillic roundtrip verified');
+
+    // Verify wrapper script generation for EXE and MSI (syntax & structure)
+    const exeWrapper = ui.buildWindowsInstallWrapperScript({
+        fullPath: 'C:\\Аптека\\dahua_monitor.exe',
+        runArgs: '/S',
+        expectedName: 'Dahua Zabbix Monitor',
+        expectedFile: 'C:\\zabbix\\dahua\\dahua_monitor.exe'
+    });
+    assert(exeWrapper.includes('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8'), 'Missing UTF8 OutputEncoding');
+    assert(exeWrapper.includes('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'), 'Missing x64 Uninstall');
+    assert(exeWrapper.includes('HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'), 'Missing WOW6432Node Uninstall');
+    assert(exeWrapper.includes('Start-Sleep -Seconds 3'), 'Missing 3s polling interval');
+    assert(exeWrapper.includes('RESULT_JSON:'), 'Missing RESULT_JSON marker');
+
+    const msiWrapper = ui.buildWindowsInstallWrapperScript({
+        fullPath: 'C:\\Temp\\1c_setup.msi',
+        runArgs: '/qn /norestart',
+        expectedName: '',
+        expectedFile: ''
+    });
+    assert(msiWrapper.includes("Start-Process -FilePath 'msiexec.exe'"), 'Missing msiexec invocation');
+    assert(msiWrapper.includes('/L*V'), 'Missing MSI verbose log flag');
+
+    // Verify RESULT_JSON parser edge cases
+    assert.strictEqual(ui.parseWrapperResultJson('random output without marker'), null);
+    assert.strictEqual(ui.parseWrapperResultJson('RESULT_JSON:{bad json'), null);
+    const rebootParsed = ui.parseWrapperResultJson('line1\nRESULT_JSON:{"status":"installed_reboot_required","installed":true,"exit_code":3010,"app_name":"Test","app_version":"1.0","file_verified":false,"log_tail":null}\n');
+    assert.strictEqual(rebootParsed.status, 'installed_reboot_required');
+    assert.strictEqual(rebootParsed.exit_code, 3010);
+
+    // Verify alternative silent args progression
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('dahua_monitor.exe', '/S', 1, null), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('app.msi', '/qn /norestart', 1, null), null);
+    console.log('✅ Wrapper script, RESULT_JSON parser, and alternative args verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });
