@@ -1595,7 +1595,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.1</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.2</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2030,12 +2030,29 @@ module.exports = function (parent) {
                 if (infoEl) {
                     infoEl.innerHTML = `
                         <div style="font-size: 20px; color: #34d399; margin-bottom: 4px;">✅ Файл готов к установке</div>
-                        <div style="font-weight: 600; font-size: 14px;">${file.name} (${self.formatBytes(file.size)})</div>
-                        <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">ИИ-Агент автоматически подбирает параметры тихой установки...</div>
+                        <div style="font-weight: 600; font-size: 14px;">${self.escapeHtml(file.name)} (${self.formatBytes(file.size)})</div>
+                        <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">Выберите шаблон/ключи или при необходимости нажмите «🤖 Подобрать ключи ИИ».</div>
                     `;
                 }
 
-                self.suggestInstallParams(file);
+                var statusEl = document.getElementById('md-ai-detect-status');
+                if (statusEl) { statusEl.style.display = 'none'; statusEl.innerHTML = ''; }
+
+                var argsEl = document.getElementById('md-ai-run-args');
+                var presetEl = document.getElementById('md-ai-preset');
+                if (presetEl && (!argsEl || argsEl.dataset.userEdited !== '1')) {
+                    var lower = file.name.toLowerCase();
+                    if (lower.endsWith('.msi')) {
+                        presetEl.value = 'msi';
+                        self.onAiPresetChange('msi');
+                    } else if (lower.endsWith('.ps1')) {
+                        presetEl.value = 'ps1';
+                        self.onAiPresetChange('ps1');
+                    } else if (lower.endsWith('.bat') || lower.endsWith('.cmd')) {
+                        presetEl.value = 'cmd';
+                        self.onAiPresetChange('cmd');
+                    }
+                }
             },
 
             renderSettingsTab: function () {
