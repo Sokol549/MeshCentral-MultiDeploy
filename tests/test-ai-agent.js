@@ -54,8 +54,8 @@ const mockMeshServer = {
             if (cb) cb(null);
         }
     },
-    DispatchEvent: function (targets, evt) {
-        dispatchedEvents.push({ targets: targets, evt: evt });
+    DispatchEvent: function (targets, parent, evt) {
+        dispatchedEvents.push({ targets: targets, parent: parent, evt: evt });
     },
     webserver: {
         wsagents: {}

@@ -764,37 +764,10 @@ module.exports = function (parent) {
             req.on('end', function () {
                 try {
                     var data = JSON.parse(body || '{}');
-                    var nodeId = data.nodeId;
-                    var tag = (data.tag || '').trim();
-
-                    if (!nodeId || !tag) {
-                        return res.status(400).json({ ok: false, error: 'nodeId и tag обязательны' });
-                    }
-
-                    if (obj.meshServer.db && typeof obj.meshServer.db.Get === 'function' && typeof obj.meshServer.db.Set === 'function') {
-                        obj.meshServer.db.Get(nodeId, function (err, nodes) {
-                            if (err || !nodes || nodes.length === 0) {
-                                return res.json({ ok: false, error: 'Компьютер не найден в базе данных MeshCentral' });
-                            }
-                            var node = nodes[0];
-                            node.tags = node.tags || [];
-                            if (node.tags.indexOf(tag) === -1) {
-                                node.tags.push(tag);
-                                obj.meshServer.db.Set(node);
-                                if (typeof obj.meshServer.DispatchEvent === 'function') {
-                                    obj.meshServer.DispatchEvent(['*', node.meshid], {
-                                        etype: 'node',
-                                        action: 'changenode',
-                                        nodeid: node._id,
-                                        node: node
-                                    });
-                                }
-                            }
-                            return res.json({ ok: true, tags: node.tags, added: true });
-                        });
-                    } else {
-                        return res.json({ ok: true, simulated: true, tags: [tag] });
-                    }
+                    addNodeTagToDb(data.nodeId, data.tag, function (result) {
+                        if (result.statusCode) res.status(result.statusCode);
+                        res.json(result);
+                    });
                 } catch (e) {
                     res.status(500).json({ ok: false, error: e.message });
                 }
@@ -982,13 +955,20 @@ module.exports = function (parent) {
                 node.tags = node.tags || [];
                 if (node.tags.indexOf(tagTrimmed) === -1) {
                     node.tags.push(tagTrimmed);
+                    node.tags.sort();
                     obj.meshServer.db.Set(node);
                     if (typeof obj.meshServer.DispatchEvent === 'function') {
-                        obj.meshServer.DispatchEvent(['*', node.meshid], {
+                        var web = obj.meshServer.webserver;
+                        var targets = (web && typeof web.CreateNodeDispatchTargets === 'function')
+                            ? web.CreateNodeDispatchTargets(node.meshid, node._id)
+                            : ['*', node.meshid, node._id];
+                        var safeNode = (web && typeof web.CloneSafeNode === 'function') ? web.CloneSafeNode(node) : node;
+                        obj.meshServer.DispatchEvent(targets, obj, {
                             etype: 'node',
                             action: 'changenode',
                             nodeid: node._id,
-                            node: node
+                            node: safeNode,
+                            msg: 'Device tags changed'
                         });
                     }
                 }
@@ -1595,7 +1575,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.2</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.3</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2527,6 +2507,19 @@ module.exports = function (parent) {
                     node.stageText = '🏷️ Добавление тега [' + tagVal + '] в MeshCentral...';
                     self.updateMonitorUI(job);
                     p = p.then(function () {
+                        // Also send native changedevice command so MeshCentral's UI & server cache sync immediately
+                        try {
+                            var liveNode = (typeof getNodeFromId === 'function') ? getNodeFromId(nodeId) : null;
+                            var baseTags = (liveNode && Array.isArray(liveNode.tags)) ? liveNode.tags.slice() : [];
+                            if (baseTags.indexOf(tagVal) === -1) {
+                                baseTags.push(tagVal);
+                                baseTags.sort();
+                                var ms = (typeof meshserver !== 'undefined' && meshserver) ? meshserver : window.meshserver;
+                                if (ms && typeof ms.send === 'function') {
+                                    ms.send({ action: 'changedevice', nodeid: nodeId, tags: baseTags });
+                                }
+                            }
+                        } catch (ce) {}
                         return self.sendServerAction('addTag', { nodeId: nodeId, tag: tagVal })
                         .then(function (res) {
                             if (res.ok) {
