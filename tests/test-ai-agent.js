@@ -308,7 +308,7 @@ async function runTests() {
     assert(exeWrapper.includes('[Console]::OutputEncoding=[Text.Encoding]::UTF8'), 'Missing UTF8 OutputEncoding');
     assert(exeWrapper.includes('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'), 'Missing x64 Uninstall');
     assert(exeWrapper.includes('HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'), 'Missing WOW6432Node Uninstall');
-    assert(exeWrapper.includes('Start-Sleep 3'), 'Missing 3s polling interval');
+    assert(exeWrapper.includes('sleep 3'), 'Missing 3s polling interval');
     assert(exeWrapper.includes('RESULT_JSON:'), 'Missing RESULT_JSON marker');
     const exeCmd = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + ui.encodePowerShellUtf16LE(exeWrapper);
     assert(exeCmd.length < 7500, 'Command length (' + exeCmd.length + ') exceeds safe cmd.exe 8191 limit');
@@ -320,7 +320,7 @@ async function runTests() {
         expectedName: '',
         expectedFile: ''
     });
-    assert(msiWrapper.includes("Start-Process 'msiexec.exe'"), 'Missing msiexec invocation');
+    assert(msiWrapper.includes("saps 'msiexec.exe'"), 'Missing msiexec invocation');
     assert(msiWrapper.includes('/L*V'), 'Missing MSI verbose log flag');
 
     // Verify RESULT_JSON parser edge cases

@@ -1667,7 +1667,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.4.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.4.1</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2716,16 +2716,18 @@ module.exports = function (parent) {
                 return [
                     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';",
                     "$f='" + fullPath + "';$a='" + runArgs + "';$en='" + expectedName + "';$ef='" + expectedFile + "';",
-                    "function g{$m=@{};foreach($p in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')){Get-ItemProperty $p -EA 0|%{if($_.PSPath){$m[[string]$_.PSPath]=@{N=[string]$_.DisplayName;V=[string]$_.DisplayVersion}}}};return $m};",
-                    "$b=g;$lf=$null;$ec=0;$pe=$null;",
-                    "try{if($f.ToLower().EndsWith('.msi')){$lf=Join-Path $env:TEMP ('md_'+[guid]::NewGuid().ToString('N')+'.log');$mf=if($a){$a}else{'/qn /norestart'};$p=Start-Process 'msiexec.exe' -ArgumentList ('/i \"'+$f+'\" '+$mf+' /L*V \"'+$lf+'\"') -PassThru -Wait -WindowStyle Hidden}else{if($a){$p=Start-Process $f -ArgumentList $a -PassThru -Wait -WindowStyle Hidden}else{$p=Start-Process $f -PassThru -Wait -WindowStyle Hidden}};if($p -and $null -ne $p.ExitCode){$ec=$p.ExitCode}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "function g{$m=@{};foreach($p in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')){gp $p -EA 0|%{if($_.PSPath){$m[[string]$_.PSPath]=@{N=[string]$_.DisplayName;V=[string]$_.DisplayVersion}}}};return $m};",
+                    "function gs{$s=@{};gsv -EA 0|%{$s[[string]$_.Name]=[string]$_.DisplayName};return $s};",
+                    "$b=g;$bs=gs;$gid=[guid]::NewGuid().ToString('N');$lf=$null;$so=\"$env:TEMP\\mdo_$gid.log\";$se=\"$env:TEMP\\mde_$gid.log\";$ec=0;$pe=$null;",
+                    "try{if($f.ToLower().EndsWith('.msi')){$lf=\"$env:TEMP\\md_$gid.log\";$mf=if($a){$a}else{'/qn /norestart'};$p=saps 'msiexec.exe' -ArgumentList \"/i `\"$f`\" $mf /L*V `\"$lf`\"\" -PassThru -Wait -WindowStyle Hidden}else{if($a){$p=saps $f -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError $se -PassThru -Wait -WindowStyle Hidden}else{$p=saps $f -RedirectStandardOutput $so -RedirectStandardError $se -PassThru -Wait -WindowStyle Hidden}};if($p -and $null -ne $p.ExitCode){$ec=$p.ExitCode}}catch{$ec=-1;$pe=$_.Exception.Message};",
                     "$ok=$false;$an=$null;$av=$null;$fv=$false;",
-                    "for($t=0;$t -le 45;$t+=3){$af=g;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b.ContainsKey($k)) -or ($b[$k].V -ne $e.V) -or ($en -and ($e.N -like ('*'+$en+'*')))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if($ef -and (Test-Path -LiteralPath $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){Start-Sleep 3}};",
+                    "for($t=0;$t -le 45;$t+=3){$af=g;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b.ContainsKey($k)) -or ($b[$k].V -ne $e.V) -or ($en -and ($e.N -like \"*$en*\"))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=gs;foreach($sk in $as.Keys){if(-not $bs.ContainsKey($sk)){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LiteralPath $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}};",
                     "if($ef -and -not $fv -and (Test-Path -LiteralPath $ef)){$fv=$true};",
-                    "$lt=$null;if(-not $ok){if($lf -and (Test-Path -LiteralPath $lf)){try{$ls=Get-Content -LiteralPath $lf -Tail 15 -EA 0;if($ls){$lt=$ls -join \"`n\"}}catch{}}elseif($pe){$lt=$pe}};",
+                    "$lt=$null;if(-not $ok){$pts=@();if($lf -and (Test-Path -LiteralPath $lf)){try{$ls=gc -LiteralPath $lf -Tail 15 -EA 0;if($ls){$pts+=$ls}}catch{}};foreach($rf in @($se,$so)){if(Test-Path -LiteralPath $rf){try{$rs=gc -LiteralPath $rf -Tail 10 -EA 0;if($rs){$pts+=$rs}}catch{}}};if($pts.Count -gt 0){$lt=($pts|select -Last 15) -join \"`n\"}elseif($pe){$lt=$pe}};",
+                    "rm $so,$se -Force -EA 0;",
                     "$st='failed';if($ok -and ($ec -eq 3010)){$st='installed_reboot_required'}elseif($ok){$st='installed'}elseif((-not $ok) -and ($ec -in @(1618,32))){$st='retry_busy'};",
                     "Write-Output ('RESULT_JSON:'+([ordered]@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$an;app_version=$av;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress))"
-                ].join('\n');
+                ].join('');
             },
 
             parseWrapperResultJson: function (stdout) {
@@ -2800,7 +2802,10 @@ module.exports = function (parent) {
                             });
                         } else {
                             if (!parsed.installed) {
-                                var cleanedRaw = rawOut.replace(/RESULT_JSON:.*$/gm, '').trim();
+                                var cleanedRaw = rawOut
+                                    .replace(/powershell\.exe[^\r\n]*-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '')
+                                    .replace(/RESULT_JSON:.*$/gm, '')
+                                    .trim();
                                 if (cleanedRaw) parsed.raw_stdout_tail = cleanedRaw.slice(-500);
                             }
                             finish(null, parsed);
