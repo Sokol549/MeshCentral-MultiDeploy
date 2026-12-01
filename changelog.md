@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.4] - 2026-12-01
+### Improved
+- Расширена свобода диагностического анализа ИИ при сбоях установки (`status == "failed"`):
+  - ИИ получает `raw_stdout_tail`, `log_tail`, `exit_code` и анализирует реальные причины сбоя (`wrong_args`, `locked_file`, `permissions`, `prerequisite`, `antivirus`, `already_installed`, `corrupted`).
+  - ИИ может предлагать конкретные альтернативные ключи запуска (`alternative_args`), безопасную команду подготовки узла перед повтором (`remediation_cmd` с защитой от опасных команд) и практическую рекомендацию (`recommendation`) в логе и итоговом отчёте.
+  - Факт успешности по-прежнему определяется строго по `RESULT_JSON.installed` без угадывания.
+
 ## [2.3.3] - 2026-12-01
 ### Fixed
 - Исправлено присвоение тегов в MeshCentral:

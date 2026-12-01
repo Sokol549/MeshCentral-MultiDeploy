@@ -1575,7 +1575,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.3</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.4</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2411,7 +2411,10 @@ module.exports = function (parent) {
                         .then(function (verdict) {
                             node.aiVerdict = verdict;
                             var w = node.wrapperResult;
-                            self.addAiLog(node, '🤖 Наблюдатель ИИ [' + w.status + ']: ' + verdict.summary);
+                            self.addAiLog(node, '🤖 Наблюдатель ИИ [' + w.status + (verdict.root_cause ? (' / ' + verdict.root_cause) : '') + ']: ' + verdict.summary);
+                            if (verdict.recommendation && !w.installed) {
+                                self.addAiLog(node, '💡 Совет ИИ: ' + verdict.recommendation);
+                            }
 
                             if (w.status === 'installed') {
                                 return self.onAiNodeSuccess(job, nodeId, false);
@@ -2645,7 +2648,8 @@ module.exports = function (parent) {
                             return;
                         }
                         if (message.action !== 'msg' || message.type !== 'runcommands') return;
-                        var parsed = self.parseWrapperResultJson(message.result);
+                        var rawOut = String(message.result || '');
+                        var parsed = self.parseWrapperResultJson(rawOut);
                         if (!parsed) {
                             finish(null, {
                                 status: 'failed',
@@ -2654,9 +2658,13 @@ module.exports = function (parent) {
                                 app_name: null,
                                 app_version: null,
                                 file_verified: false,
-                                log_tail: String(message.result || '').slice(-600) || 'Враппер не вернул RESULT_JSON'
+                                log_tail: rawOut.slice(-600) || 'Враппер не вернул RESULT_JSON'
                             });
                         } else {
+                            if (!parsed.installed) {
+                                var cleanedRaw = rawOut.replace(/RESULT_JSON:.*$/gm, '').trim();
+                                if (cleanedRaw) parsed.raw_stdout_tail = cleanedRaw.slice(-500);
+                            }
                             finish(null, parsed);
                         }
                     }
@@ -2702,13 +2710,14 @@ module.exports = function (parent) {
                         {
                             role: 'system',
                             content: [
-                                'Ты — наблюдающий ИИ-агент MeshCentral. Запрещено угадывать статус установки по сырому выводу консоли — опирайся ТОЛЬКО на детерминированный RESULT_JSON от PowerShell-враппера.',
-                                'Жёсткие правила:',
-                                '1) status == "installed": установка выполнена, прекратить попытки.',
-                                '2) status == "installed_reboot_required" (код 3010): считать установку успешной, НЕ перезапускать инсталлятор повторно, пометить хост как требующий перезагрузки.',
-                                '3) status == "retry_busy" (коды 1618, 32): подождать 45-60 сек и повторить запуск с теми же параметрами (максимум 3 попытки).',
-                                '4) status == "failed": если использовался .exe со стандартным ключом /S и в реестре ничего не появилось — предложить альтернативные тихие ключи (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART для Inno Setup или /s для InstallShield); если после 3 попыток installed == false, остановить ретраи и вывести диагностику с exit_code и log_tail.',
-                                'Отвечай строго в JSON без markdown: {"summary": "краткое резюме на русском", "alternative_args": "альтернативный ключ или null"}'
+                                'Ты — опытный системный инженер и наблюдающий ИИ-агент MeshCentral. Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
+                                'Жёсткие правила статусов:',
+                                '1) status == "installed": установка выполнена.',
+                                '2) status == "installed_reboot_required" (код 3010): установка успешна, НЕ перезапускать, требуется перезагрузка.',
+                                '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами (макс. 3 попытки).',
+                                '4) status == "failed": у тебя есть ПОЛНАЯ СВОБОДА технического анализа причины сбоя! Проанализируй exit_code, имя файла, currentArgs, log_tail, raw_stdout_tail и attempt. Рассмотри все реальные причины: неподходящие тихие ключи (NSIS /S vs Inno /VERYSILENT /SUPPRESSMSGBOXES /NORESTART vs InstallShield /s vs WiX /quiet vs 7z -y), блокировка антивирусом/Defender/SmartScreen, нехватка зависимостей (.NET/VC++), занятый/заблокированный файл, уже установленная более новая версия, повреждённый пакет или несовпадение expectedName/expectedFile.',
+                                'Если видишь, как безопасно подготовить узел перед повтором (например, остановить мешающий процесс приложения), укажи безопасную однострочную CMD/PowerShell команду в remediation_cmd (или null).',
+                                'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|unknown", "alternative_args": "альтернативные ключи для .exe или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
                             ].join(' ')
                         },
                         {
@@ -2717,26 +2726,28 @@ module.exports = function (parent) {
                                 targetNode: node.name,
                                 fileName: job.fileName,
                                 currentArgs: currentArgs,
+                                expectedName: job.expectedName || null,
+                                expectedFile: job.expectedFile || null,
                                 attempt: node.attempts,
                                 result_json: wrapperResult
                             })
                         }
                     ],
-                    temperature: 0.1,
-                    max_tokens: 400
+                    temperature: 0.25,
+                    max_tokens: 900
                 };
 
                 function fallbackSummary() {
                     if (wrapperResult.status === 'installed') {
-                        return { summary: 'Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')', alternative_args: null };
+                        return { summary: 'Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')', root_cause: null, alternative_args: null, remediation_cmd: null, recommendation: null };
                     }
                     if (wrapperResult.status === 'installed_reboot_required') {
-                        return { summary: 'Установлено (требуется перезагрузка, код 3010): ' + (wrapperResult.app_name || job.fileName), alternative_args: null };
+                        return { summary: 'Установлено (требуется перезагрузка, код 3010): ' + (wrapperResult.app_name || job.fileName), root_cause: null, alternative_args: null, remediation_cmd: null, recommendation: 'Перезагрузите компьютер для завершения установки.' };
                     }
                     if (wrapperResult.status === 'retry_busy') {
-                        return { summary: 'Хост занят (код ' + wrapperResult.exit_code + '), требуется ожидание 45 сек и повтор.', alternative_args: null };
+                        return { summary: 'Хост занят (код ' + wrapperResult.exit_code + '), требуется ожидание 45 сек и повтор.', root_cause: 'locked_file', alternative_args: null, remediation_cmd: null, recommendation: null };
                     }
-                    return { summary: 'Ошибка установки (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), alternative_args: null };
+                    return { summary: 'Ошибка установки (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), root_cause: 'unknown', alternative_args: null, remediation_cmd: null, recommendation: 'Проверьте тип установщика и тихие ключи локально на тестовом ПК.' };
                 }
 
                 return this.sendServerAction('aiChat', payload)
@@ -2778,12 +2789,20 @@ module.exports = function (parent) {
                 var node = job.nodes[nodeId];
                 var target = self.getNativeTarget(job, node);
                 return new Promise(function (resolve) {
-                    var cmd = target.isWindows
-                        ? 'cmd.exe /c taskkill /F /IM msiexec.exe /IM setup.exe /T 2>nul & timeout /t 2 /nobreak >nul'
-                        : 'killall -9 msiexec setup 2>/dev/null; sleep 2';
+                    var customCmd = (verdict && typeof verdict.remediation_cmd === 'string') ? verdict.remediation_cmd.trim() : '';
+                    var isDangerous = /\b(format|diskpart|cipher|bcdedit|shutdown|reboot)\b|rd\s+\/s|rm\s+-rf|Remove-Item.*-Recurse\s+[A-Za-z]:\\?\s*$/i.test(customCmd);
+                    var cmd;
+                    if (customCmd && !isDangerous) {
+                        cmd = customCmd;
+                        self.addAiLog(node, '🛠️ Запуск команды исправления от ИИ: ' + customCmd);
+                    } else {
+                        cmd = target.isWindows
+                            ? 'cmd.exe /c taskkill /F /IM msiexec.exe /IM setup.exe /T 2>nul & timeout /t 2 /nobreak >nul'
+                            : 'killall -9 msiexec setup 2>/dev/null; sleep 2';
+                        self.addAiLog(node, '🛠️ Выполнено принудительное завершение зависших установщиков msiexec/setup');
+                    }
                     try {
                         meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: cmd });
-                        self.addAiLog(node, '🛠️ Выполнено принудительное завершение зависших установщиков msiexec/setup');
                     } catch (e) {}
                     setTimeout(resolve, 3000);
                 });
@@ -2813,7 +2832,7 @@ module.exports = function (parent) {
                                 failCount: failedNodes.length,
                                 tag: job.tag || 'без тега',
                                 successNodes: successNodes.map(function (n) { return { name: n.name, verdict: n.aiVerdict ? n.aiVerdict.summary : 'Успешно' }; }),
-                                failedNodes: failedNodes.map(function (n) { return { name: n.name, error: n.error, verdict: n.aiVerdict ? n.aiVerdict.summary : '' }; }),
+                                failedNodes: failedNodes.map(function (n) { return { name: n.name, error: n.error, root_cause: n.aiVerdict ? n.aiVerdict.root_cause : null, recommendation: n.aiVerdict ? n.aiVerdict.recommendation : null, verdict: n.aiVerdict ? n.aiVerdict.summary : '' }; }),
                                 remediatedNodes: remediatedNodes.map(function (n) { return { name: n.name, attempts: n.attempts }; })
                             })
                         }
