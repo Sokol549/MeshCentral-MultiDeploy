@@ -330,10 +330,31 @@ async function runTests() {
     assert.strictEqual(rebootParsed.status, 'installed_reboot_required');
     assert.strictEqual(rebootParsed.exit_code, 3010);
 
-    // Verify alternative silent args progression
-    assert.strictEqual(ui.getNextAlternativeSilentArgs('dahua_monitor.exe', '/S', 1, null), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
-    assert.strictEqual(ui.getNextAlternativeSilentArgs('app.msi', '/qn /norestart', 1, null), null);
-    console.log('✅ Wrapper script, RESULT_JSON parser, and alternative args verified');
+    // Verify alternative silent args progression with triedArgs & detectedSignature
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('dahua_monitor.exe', '/S', 1, null, ['/S']), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('dahua_monitor.exe', '/S', 2, null, ['/S', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART']), '/s');
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('app.exe', '/S', 1, null, ['/S'], { hint: 'Inno Setup', args: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+    assert.strictEqual(ui.getNextAlternativeSilentArgs('app.msi', '/qn /norestart', 1, null, ['/qn /norestart']), null);
+    console.log('✅ Wrapper script, RESULT_JSON parser, and triedArgs progression verified');
+
+    // 8. Test Web Search for silent install args (webSearchSilentArgs)
+    console.log('\n[Test 8] Testing online silent-switch search (SilentInstallHQ + Winget.run)...');
+    const webSearchRes = await new Promise((resolve) => {
+        const wsHookClient = {
+            user: { _id: 'user//admin', siteadmin: -1 },
+            ws: {
+                send: function (str) {
+                    const msg = JSON.parse(str);
+                    if (msg.requestId === 'req_web_1') resolve(msg);
+                }
+            }
+        };
+        plugin.serveraction({ pluginaction: 'webSearchSilentArgs', requestId: 'req_web_1', query: 'AnyDesk_7.1.exe' }, wsHookClient);
+    });
+    assert.strictEqual(webSearchRes.ok, true);
+    assert.strictEqual(webSearchRes.query, 'AnyDesk');
+    assert(Array.isArray(webSearchRes.results) && webSearchRes.results.length > 0, 'Expected at least 1 online result for AnyDesk');
+    console.log('✅ Online search returned ' + webSearchRes.results.length + ' source(s) for "' + webSearchRes.query + '"');
 
     // Clean up test data dir
     try {

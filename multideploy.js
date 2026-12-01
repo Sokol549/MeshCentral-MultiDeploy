@@ -1051,7 +1051,99 @@ module.exports = function (parent) {
                 sendToClient(client, Object.assign({ requestId: requestId }, result));
             });
         }
+
+        if (action === 'webSearchSilentArgs') {
+            return searchSilentInstallOnline(cmd.query || '', function (result) {
+                sendToClient(client, Object.assign({ requestId: requestId }, result));
+            });
+        }
     };
+
+    function fetchJsonGet(targetUrl, timeoutMs, cb) {
+        try {
+            var req = https.get(targetUrl, {
+                headers: { 'User-Agent': 'MeshCentral-MultiDeploy/2.4', 'Accept': 'application/json' },
+                timeout: timeoutMs || 4000
+            }, function (res) {
+                var data = '';
+                res.on('data', function (c) {
+                    if (data.length < 200000) data += c;
+                });
+                res.on('end', function () {
+                    try {
+                        if (res.statusCode >= 200 && res.statusCode < 300) {
+                            cb(null, JSON.parse(data));
+                        } else {
+                            cb(new Error('HTTP ' + res.statusCode));
+                        }
+                    } catch (e) { cb(e); }
+                });
+            });
+            req.on('error', cb);
+            req.on('timeout', function () { req.destroy(); cb(new Error('timeout')); });
+        } catch (e) { cb(e); }
+    }
+
+    function searchSilentInstallOnline(rawQuery, cb) {
+        var cleanQuery = String(rawQuery || '')
+            .replace(/\.(exe|msi|bat|cmd|ps1|zip)$/i, '')
+            .replace(/(?:^|[\s_\-])v?\d+(?:\.\d+)+(?=$|[\s_\-])/gi, ' ')
+            .replace(/[_\-.]+/g, ' ')
+            .replace(/\b(setup|install|installer|x64|x86|win32|win64)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        if (!cleanQuery) return cb({ ok: true, query: '', results: [] });
+
+        var qEnc = encodeURIComponent(cleanQuery);
+        var results = [];
+        var pending = 2;
+
+        function doneOne() {
+            pending--;
+            if (pending === 0) {
+                cb({ ok: true, query: cleanQuery, results: results });
+            }
+        }
+
+        // Source 1: SilentInstallHQ WordPress JSON API
+        fetchJsonGet('https://silentinstallhq.com/wp-json/wp/v2/posts?search=' + qEnc + '&per_page=2&_fields=title,excerpt,content,link', 4000, function (err, posts) {
+            if (!err && Array.isArray(posts)) {
+                posts.forEach(function (p) {
+                    var title = (p.title && p.title.rendered) ? p.title.rendered.replace(/<[^>]+>/g, '').trim() : '';
+                    var body = (p.content && p.content.rendered) ? p.content.rendered.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+                    var flags = body.match(/(\/[A-Za-z]+(?:=[^\s,;]+)?|--[a-zA-Z0-9-]+|-y\b|\/v"[^"]+")/g) || [];
+                    var uniqueFlags = [];
+                    flags.forEach(function (f) { if (uniqueFlags.indexOf(f) === -1 && uniqueFlags.length < 10) uniqueFlags.push(f); });
+                    results.push({
+                        source: 'SilentInstallHQ',
+                        title: title,
+                        link: p.link || '',
+                        flagsFound: uniqueFlags,
+                        snippet: body.slice(0, 500)
+                    });
+                });
+            }
+            doneOne();
+        });
+
+        // Source 2: Winget.run JSON API (Microsoft winget-pkgs index)
+        fetchJsonGet('https://api.winget.run/v2/packages?query=' + qEnc, 4000, function (err, wg) {
+            if (!err && wg && Array.isArray(wg.Packages)) {
+                wg.Packages.slice(0, 2).forEach(function (pkg) {
+                    var latest = pkg.Latest || {};
+                    results.push({
+                        source: 'Winget',
+                        id: pkg.Id || '',
+                        title: (latest.Name || pkg.Id || '') + (latest.Publisher ? (' (' + latest.Publisher + ')') : ''),
+                        tags: latest.Tags || [],
+                        snippet: (latest.Description || '').slice(0, 250)
+                    });
+                });
+            }
+            doneOne();
+        });
+    }
 
     // Admin request handler
     obj.handleAdminReq = function (req, res, user) {
@@ -1575,7 +1667,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.5</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.4.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -1866,38 +1958,58 @@ module.exports = function (parent) {
 
                     if (!file.slice || typeof FileReader === 'undefined') return resolve(null);
 
-                    var chunk = file.slice(0, Math.min(file.size, 262144));
-                    var reader = new FileReader();
-                    reader.onerror = function () { resolve(null); };
-                    reader.onload = function () {
-                        try {
-                            var bytes = new Uint8Array(reader.result);
-                            var text = '';
-                            for (var i = 0; i < bytes.length; i++) {
-                                var b = bytes[i];
-                                if (b >= 32 && b <= 126) text += String.fromCharCode(b);
-                                else if (b === 0) continue;
-                                else text += ' ';
-                            }
-                            if (/Inno\s*Setup/i.test(text) || /InnoSetupVersion/i.test(text)) {
-                                return resolve({ preset: 'inno', args: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', hint: 'Обнаружена сигнатура Inno Setup' });
-                            }
-                            if (/Nullsoft/i.test(text) || /NSIS\s*Error/i.test(text)) {
-                                return resolve({ preset: 'nsis', args: '/S', hint: 'Обнаружена сигнатура NSIS (Nullsoft)' });
-                            }
-                            if (/InstallShield/i.test(text)) {
-                                return resolve({ preset: 'installshield', args: '/s /v"/qn"', hint: 'Обнаружена сигнатура InstallShield' });
-                            }
-                            if (/WiX\s*Toolset/i.test(text) || /\.wixburn/i.test(text)) {
-                                return resolve({ preset: 'wix', args: '/quiet /norestart', hint: 'Обнаружена сигнатура WiX Burn' });
-                            }
-                            if (/7zS\.sfx/i.test(text) || /7-Zip\s*SFX/i.test(text)) {
-                                return resolve({ preset: '7z', args: '-y', hint: 'Обнаружен самораспаковывающийся архив 7-Zip' });
-                            }
-                        } catch (e) {}
+                    function readSliceText(blob) {
+                        return new Promise(function (resSlice) {
+                            var reader = new FileReader();
+                            reader.onerror = function () { resSlice(''); };
+                            reader.onload = function () {
+                                try {
+                                    var bytes = new Uint8Array(reader.result);
+                                    var text = '';
+                                    for (var i = 0; i < bytes.length; i++) {
+                                        var b = bytes[i];
+                                        if (b >= 32 && b <= 126) text += String.fromCharCode(b);
+                                        else if (b === 0) continue;
+                                        else text += ' ';
+                                    }
+                                    resSlice(text);
+                                } catch (e) { resSlice(''); }
+                            };
+                            reader.readAsArrayBuffer(blob);
+                        });
+                    }
+
+                    var headSlice = file.slice(0, Math.min(file.size, 262144));
+                    var tailPromise = (file.size > 262144) ? readSliceText(file.slice(Math.max(262144, file.size - 262144), file.size)) : Promise.resolve('');
+
+                    Promise.all([readSliceText(headSlice), tailPromise]).then(function (parts) {
+                        var text = (parts[0] || '') + ' ' + (parts[1] || '');
+                        if (/Inno\s*Setup/i.test(text) || /InnoSetupVersion/i.test(text)) {
+                            return resolve({ preset: 'inno', args: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', hint: 'Inno Setup' });
+                        }
+                        if (/Nullsoft/i.test(text) || /NSIS\s*Error/i.test(text)) {
+                            return resolve({ preset: 'nsis', args: '/S', hint: 'NSIS (Nullsoft)' });
+                        }
+                        if (/InstallShield/i.test(text)) {
+                            return resolve({ preset: 'installshield', args: '/s /v"/qn"', hint: 'InstallShield' });
+                        }
+                        if (/WiX\s*Toolset/i.test(text) || /\.wixburn/i.test(text)) {
+                            return resolve({ preset: 'wix', args: '/quiet /norestart', hint: 'WiX Burn' });
+                        }
+                        if (/7zS\.sfx/i.test(text) || /7-Zip\s*SFX/i.test(text)) {
+                            return resolve({ preset: '7z', args: '-y', hint: '7-Zip SFX' });
+                        }
+                        if (/WinRAR\s*SFX/i.test(text) || /Rar!/.test(text)) {
+                            return resolve({ preset: 'custom', args: '/s', hint: 'WinRAR SFX' });
+                        }
+                        if (/Advanced\s*Installer/i.test(text)) {
+                            return resolve({ preset: 'custom', args: '/exenoui /qn', hint: 'Advanced Installer' });
+                        }
+                        if (/Squirrel/i.test(text)) {
+                            return resolve({ preset: 'custom', args: '--silent', hint: 'Squirrel Setup' });
+                        }
                         resolve(null);
-                    };
-                    reader.readAsArrayBuffer(chunk);
+                    }).catch(function () { resolve(null); });
                 });
             },
 
@@ -1918,38 +2030,43 @@ module.exports = function (parent) {
                     return;
                 }
 
-                if (detectBtn) { detectBtn.disabled = true; detectBtn.innerText = '⏳ Анализ...'; }
+                if (detectBtn) { detectBtn.disabled = true; detectBtn.innerText = '⏳ Поиск и анализ...'; }
                 if (statusEl) {
                     statusEl.style.display = 'block';
-                    statusEl.innerHTML = '🔍 Анализ файла <strong>' + self.escapeHtml(file.name) + '</strong> и подбор тихих ключей через ИИ...';
+                    statusEl.innerHTML = '🌐 Анализ сигнатур <strong>' + self.escapeHtml(file.name) + '</strong> и поиск тихих ключей в интернете...';
                 }
 
-                self.inspectLocalInstallerSignature(file).then(function (sig) {
+                var webPromise = self.sendServerAction('webSearchSilentArgs', { query: file.name }).catch(function () { return { ok: false, results: [] }; });
+                Promise.all([self.inspectLocalInstallerSignature(file), webPromise]).then(function (pair) {
+                    var sig = pair[0];
+                    var webRes = pair[1];
+                    self.detectedFileSignature = sig;
+
                     if (sig && presetEl && argsEl && (forceOverwrite || !userEdited)) {
-                        presetEl.value = sig.preset;
+                        var hasSigOpt = Array.prototype.some.call(presetEl.options, function (o) { return o.value === sig.preset; });
+                        presetEl.value = hasSigOpt ? sig.preset : 'custom';
                         argsEl.value = sig.args;
-                        if (statusEl) {
-                            statusEl.innerHTML = '🔍 Предварительно определено: <strong>' + sig.hint + '</strong> (<code>' + sig.args + '</code>). Уточнение у ИИ...';
-                        }
                     }
 
+                    var webResults = (webRes && webRes.ok && Array.isArray(webRes.results)) ? webRes.results : [];
                     var payload = {
                         messages: [
                             {
                                 role: 'system',
-                                content: 'Ты — инженер по массовому развёртыванию ПО в Windows/Linux. По имени файла, размеру и найденной сигнатуре установщика определи тип программы и точные ключи ТИХОЙ (без окон и подтверждений) установки. Если точный тип .exe неизвестен, не возвращай пустую строку без причины, а предложи наиболее вероятный тихий ключ или custom. Отвечай строго в формате JSON без markdown: {"preset":"msi|inno|nsis|installshield|wix|7z|ps1|cmd|custom","args":"ключи запуска","programName":"название ПО","confidence":0-100,"reason":"краткое пояснение на русском","suggestedTag":"краткий_тег_без_пробелов"}'
+                                content: 'Ты — инженер по массовому развёртыванию ПО. Тебе даны имя файла, размер, локальная сигнатура движка (если найдена) и реальные результаты поиска в интернете (SilentInstallHQ и Winget). Определи точные ключи ТИХОЙ установки без окон. Если найдена сигнатура движка или точные флаги из интернета — опирайся в первую очередь на них. Отвечай строго в формате JSON без markdown: {"preset":"msi|inno|nsis|installshield|wix|7z|ps1|cmd|custom","args":"ключи запуска","programName":"название ПО","confidence":0-100,"reason":"краткое пояснение на русском","suggestedTag":"краткий_тег_без_пробелов"}'
                             },
                             {
                                 role: 'user',
                                 content: JSON.stringify({
                                     fileName: file.name,
                                     fileSizeBytes: file.size,
-                                    detectedSignature: sig ? sig.hint : 'не определена по заголовку'
+                                    detectedSignature: sig ? (sig.hint + ' (' + sig.args + ')') : 'не определена',
+                                    webSearchResults: webResults
                                 })
                             }
                         ],
                         temperature: 0.1,
-                        max_tokens: 400
+                        max_tokens: 450
                     };
 
                     return self.sendServerAction('aiChat', payload).then(function (res) {
@@ -1960,7 +2077,6 @@ module.exports = function (parent) {
                             var suggestion = JSON.parse(raw);
                             var suggestedArgs = (typeof suggestion.args === 'string') ? suggestion.args.trim() : '';
 
-                            // Never erase user-entered args or overwrite with empty string!
                             var shouldApply = suggestedArgs.length > 0 && (forceOverwrite || !userEdited);
                             if (shouldApply) {
                                 if (presetEl && suggestion.preset) {
@@ -1973,6 +2089,7 @@ module.exports = function (parent) {
                             }
 
                             if (statusEl) {
+                                var webBadge = webResults.length > 0 ? (' 🌐 (найдено источников: ' + webResults.length + ')') : '';
                                 var applyBtn = '';
                                 if (!shouldApply && suggestedArgs.length > 0) {
                                     var safeArgsAttr = suggestedArgs.replace(/'/g, "\\'");
@@ -1984,7 +2101,7 @@ module.exports = function (parent) {
                                     tagBtn = ' <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 2px 8px; margin-left: 6px;" onclick="document.getElementById(\'md-ai-tag\').value=\'' + safeTag + '\'">🏷️ Тег: ' + self.escapeHtml(safeTag) + '</button>';
                                 }
                                 var argsLabel = suggestedArgs ? ('<code>' + self.escapeHtml(suggestedArgs) + '</code>') : '<em>не определены (оставлены ваши ключи)</em>';
-                                statusEl.innerHTML = '🤖 <strong>ИИ-подбор (' + self.escapeHtml(suggestion.programName || file.name) + '):</strong> ' + argsLabel + ' — ' + self.escapeHtml(suggestion.reason || '') + ' (' + (suggestion.confidence || 90) + '%).' + applyBtn + tagBtn;
+                                statusEl.innerHTML = '🤖 <strong>ИИ-подбор' + webBadge + ' (' + self.escapeHtml(suggestion.programName || file.name) + '):</strong> ' + argsLabel + ' — ' + self.escapeHtml(suggestion.reason || '') + ' (' + (suggestion.confidence || 90) + '%).' + applyBtn + tagBtn;
                             }
                         } else if (statusEl) {
                             if (sig) {
@@ -2005,6 +2122,10 @@ module.exports = function (parent) {
                 var file = files[0];
                 self.uploadedFile = { file: file, fileName: file.name, fileSize: file.size };
                 self.uploadedFiles = [file];
+                self.detectedFileSignature = null;
+                self.inspectLocalInstallerSignature(file).then(function (sig) {
+                    self.detectedFileSignature = sig;
+                });
 
                 var infoEl = document.getElementById('md-file-info');
                 if (infoEl) {
@@ -2249,6 +2370,8 @@ module.exports = function (parent) {
                     runArgs: runArgs,
                     expectedName: expectedName,
                     expectedFile: expectedFile,
+                    detectedSignature: self.detectedFileSignature || null,
+                    webSearchResults: null,
                     tag: tag,
                     selfHeal: selfHeal,
                     maxRetries: maxRetries,
@@ -2277,6 +2400,7 @@ module.exports = function (parent) {
                             speed: 0,
                             attempts: 1,
                             currentArgs: runArgs,
+                            triedArgs: [],
                             exitCode: null,
                             error: null,
                             rebootRequired: false,
@@ -2366,6 +2490,8 @@ module.exports = function (parent) {
                     if (job.cancelled) return Promise.resolve();
 
                     var argsToUse = node.currentArgs !== undefined ? node.currentArgs : (job.runArgs || '');
+                    node.triedArgs = node.triedArgs || [];
+                    if (node.triedArgs.indexOf(argsToUse) === -1) node.triedArgs.push(argsToUse);
                     var transferPromise;
                     if (node.fileDelivered) {
                         self.addAiLog(node, '⚡ Файл ' + job.fileName + ' уже доставлен без ошибок — пропускаем повторную передачу');
@@ -2458,7 +2584,7 @@ module.exports = function (parent) {
                             // status === 'failed'
                             if (job.selfHeal && node.attempts < maxAttempts) {
                                 node.status = 'remediating';
-                                var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict);
+                                var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature);
                                 if (altArgs !== null && altArgs !== argsToUse) {
                                     node.currentArgs = altArgs;
                                     self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
@@ -2700,16 +2826,20 @@ module.exports = function (parent) {
                 });
             },
 
-            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict) {
+            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature) {
                 var lower = (fileName || '').toLowerCase();
                 if (!lower.endsWith('.exe')) return null;
+                var tried = Array.isArray(triedArgs) ? triedArgs : [currentArgs];
                 if (verdict && typeof verdict.alternative_args === 'string' && verdict.alternative_args.trim()) {
                     var suggested = verdict.alternative_args.trim();
-                    if (suggested !== currentArgs) return suggested;
+                    if (tried.indexOf(suggested) === -1 && suggested !== currentArgs) return suggested;
                 }
-                var candidates = ['/S', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '/s', '/quiet /norestart'];
+                if (detectedSignature && detectedSignature.args && tried.indexOf(detectedSignature.args) === -1) {
+                    return detectedSignature.args;
+                }
+                var candidates = ['/S', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '/s', '/quiet /norestart', '-y'];
                 for (var i = 0; i < candidates.length; i++) {
-                    if (candidates[i] !== currentArgs && (attempt === 1 || i >= attempt - 1)) {
+                    if (tried.indexOf(candidates[i]) === -1 && candidates[i] !== currentArgs) {
                         return candidates[i];
                     }
                 }
@@ -2717,37 +2847,14 @@ module.exports = function (parent) {
             },
 
             verifyAiInstallResult: function (job, node, wrapperResult, currentArgs) {
-                var payload = {
-                    messages: [
-                        {
-                            role: 'system',
-                            content: [
-                                'Ты — опытный системный инженер и наблюдающий ИИ-агент MeshCentral. Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
-                                'Жёсткие правила статусов:',
-                                '1) status == "installed": установка выполнена.',
-                                '2) status == "installed_reboot_required" (код 3010): установка успешна, НЕ перезапускать, требуется перезагрузка.',
-                                '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами (макс. 3 попытки).',
-                                '4) status == "failed": у тебя есть ПОЛНАЯ СВОБОДА технического анализа причины сбоя! Проанализируй exit_code, имя файла, currentArgs, log_tail, raw_stdout_tail и attempt. Рассмотри все реальные причины: неподходящие тихие ключи (NSIS /S vs Inno /VERYSILENT /SUPPRESSMSGBOXES /NORESTART vs InstallShield /s vs WiX /quiet vs 7z -y), блокировка антивирусом/Defender/SmartScreen, нехватка зависимостей (.NET/VC++), занятый/заблокированный файл, уже установленная более новая версия, повреждённый пакет или несовпадение expectedName/expectedFile.',
-                                'Если видишь, как безопасно подготовить узел перед повтором (например, остановить мешающий процесс приложения), укажи безопасную однострочную CMD/PowerShell команду в remediation_cmd (или null).',
-                                'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|unknown", "alternative_args": "альтернативные ключи для .exe или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
-                            ].join(' ')
-                        },
-                        {
-                            role: 'user',
-                            content: JSON.stringify({
-                                targetNode: node.name,
-                                fileName: job.fileName,
-                                currentArgs: currentArgs,
-                                expectedName: job.expectedName || null,
-                                expectedFile: job.expectedFile || null,
-                                attempt: node.attempts,
-                                result_json: wrapperResult
-                            })
-                        }
-                    ],
-                    temperature: 0.25,
-                    max_tokens: 900
-                };
+                var self = this;
+                var shouldWebSearch = (wrapperResult.status === 'failed' && !job.webSearchResults);
+                var webPromise = shouldWebSearch
+                    ? self.sendServerAction('webSearchSilentArgs', { query: job.fileName }).then(function (wr) {
+                        if (wr && wr.ok && Array.isArray(wr.results)) job.webSearchResults = wr.results;
+                        return job.webSearchResults || [];
+                    }).catch(function () { return []; })
+                    : Promise.resolve(job.webSearchResults || []);
 
                 function fallbackSummary() {
                     if (wrapperResult.status === 'installed') {
@@ -2762,22 +2869,57 @@ module.exports = function (parent) {
                     return { summary: 'Ошибка установки (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), root_cause: 'unknown', alternative_args: null, remediation_cmd: null, recommendation: 'Проверьте тип установщика и тихие ключи локально на тестовом ПК.' };
                 }
 
-                return this.sendServerAction('aiChat', payload)
-                    .then(function (res) {
-                        if (res && res.ok && res.data && res.data.choices && res.data.choices[0]) {
-                            var text = res.data.choices[0].message.content.trim();
-                            text = text.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
-                            try {
-                                return JSON.parse(text);
-                            } catch (e) {
-                                return fallbackSummary();
+                return webPromise.then(function (webResults) {
+                    var payload = {
+                        messages: [
+                            {
+                                role: 'system',
+                                content: [
+                                    'Ты — опытный системный инженер и наблюдающий ИИ-агент MeshCentral. Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
+                                    'Жёсткие правила статусов:',
+                                    '1) status == "installed": установка выполнена.',
+                                    '2) status == "installed_reboot_required" (код 3010): установка успешна, НЕ перезапускать, требуется перезагрузка.',
+                                    '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами (макс. 3 попытки).',
+                                    '4) status == "failed": у тебя есть ПОЛНАЯ СВОБОДА технического анализа причины сбоя! Проанализируй exit_code, имя файла, currentArgs, triedArgs, detectedSignature, webSearchResults (из интернета), log_tail, raw_stdout_tail и attempt. Никогда не предлагай в alternative_args ключи, которые уже есть в triedArgs!',
+                                    'Если видишь, как безопасно подготовить узел перед повтором (например, остановить мешающий процесс приложения), укажи безопасную однострочную CMD/PowerShell команду в remediation_cmd (или null).',
+                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|unknown", "alternative_args": "альтернативные ключи для .exe или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
+                                ].join(' ')
+                            },
+                            {
+                                role: 'user',
+                                content: JSON.stringify({
+                                    targetNode: node.name,
+                                    fileName: job.fileName,
+                                    currentArgs: currentArgs,
+                                    triedArgs: node.triedArgs || [],
+                                    detectedSignature: job.detectedSignature ? (job.detectedSignature.hint + ' (' + job.detectedSignature.args + ')') : null,
+                                    webSearchResults: webResults,
+                                    expectedName: job.expectedName || null,
+                                    expectedFile: job.expectedFile || null,
+                                    attempt: node.attempts,
+                                    result_json: wrapperResult
+                                })
                             }
+                        ],
+                        temperature: 0.25,
+                        max_tokens: 900
+                    };
+
+                    return self.sendServerAction('aiChat', payload);
+                }).then(function (res) {
+                    if (res && res.ok && res.data && res.data.choices && res.data.choices[0]) {
+                        var text = res.data.choices[0].message.content.trim();
+                        text = text.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+                        try {
+                            return JSON.parse(text);
+                        } catch (e) {
+                            return fallbackSummary();
                         }
-                        return fallbackSummary();
-                    })
-                    .catch(function () {
-                        return fallbackSummary();
-                    });
+                    }
+                    return fallbackSummary();
+                }).catch(function () {
+                    return fallbackSummary();
+                });
             },
 
             cleanRemoteFile: function (job, nodeId) {
