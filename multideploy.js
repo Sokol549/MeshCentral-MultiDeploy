@@ -1575,7 +1575,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.4</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.3.5</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2366,12 +2366,21 @@ module.exports = function (parent) {
                     if (job.cancelled) return Promise.resolve();
 
                     var argsToUse = node.currentArgs !== undefined ? node.currentArgs : (job.runArgs || '');
-                    node.status = 'uploading';
-                    node.stageText = '📥 Передача файла (' + node.attempts + '-я попытка)...';
-                    self.addAiLog(node, '📥 Начало передачи файла ' + job.fileName + ' (попытка ' + node.attempts + ' из ' + maxAttempts + ')');
-                    self.updateMonitorUI(job);
+                    var transferPromise;
+                    if (node.fileDelivered) {
+                        self.addAiLog(node, '⚡ Файл ' + job.fileName + ' уже доставлен без ошибок — пропускаем повторную передачу');
+                        transferPromise = Promise.resolve();
+                    } else {
+                        node.status = 'uploading';
+                        node.stageText = '📥 Передача файла (' + node.attempts + '-я попытка)...';
+                        self.addAiLog(node, '📥 Начало передачи файла ' + job.fileName + ' (попытка ' + node.attempts + ' из ' + maxAttempts + ')');
+                        self.updateMonitorUI(job);
+                        transferPromise = self.sendNativeFile(job, nodeId).then(function () {
+                            node.fileDelivered = true;
+                        });
+                    }
 
-                    return self.sendNativeFile(job, nodeId)
+                    return transferPromise
                         .then(function () {
                             if (job.cancelled) throw new Error('Отменено');
                             node.progress = 100;
@@ -2435,8 +2444,6 @@ module.exports = function (parent) {
                                     return new Promise(function (resolve) { setTimeout(resolve, 45000); })
                                         .then(function () {
                                             node.attempts++;
-                                            node.progress = 0;
-                                            node.bytesTransferred = 0;
                                             node.error = null;
                                         })
                                         .then(runAttempt);
@@ -2456,13 +2463,18 @@ module.exports = function (parent) {
                                     node.currentArgs = altArgs;
                                     self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
                                 }
+                                if (verdict && (verdict.root_cause === 'corrupted' || w.exit_code === -1)) {
+                                    node.fileDelivered = false;
+                                }
                                 node.stageText = '🛠️ Самоисправление и повтор (' + node.attempts + '/' + maxAttempts + ')...';
                                 self.updateMonitorUI(job);
                                 return self.applyAiRemediation(job, nodeId, verdict)
                                     .then(function () {
                                         node.attempts++;
-                                        node.progress = 0;
-                                        node.bytesTransferred = 0;
+                                        if (!node.fileDelivered) {
+                                            node.progress = 0;
+                                            node.bytesTransferred = 0;
+                                        }
                                         node.error = null;
                                         return new Promise(function (resolve) { setTimeout(resolve, 4000); });
                                     })
