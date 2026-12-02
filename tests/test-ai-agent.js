@@ -52,6 +52,11 @@ const mockMeshServer = {
         Set: function (node, cb) {
             testNodesDb[node._id] = node;
             if (cb) cb(null);
+        },
+        GetAllType: function (type, cb) {
+            if (type === 'node') cb(null, Object.values(testNodesDb));
+            else if (type === 'mesh') cb(null, [{ _id: 'mesh//test', name: 'Test Mesh' }]);
+            else cb(null, []);
         }
     },
     DispatchEvent: function (targets, parent, evt) {
@@ -420,6 +425,33 @@ async function runTests() {
     ui.toggleAiVerdict(encodeURIComponent('node//fail_1'));
     assert.strictEqual(ui.expandedVerdicts['node//fail_1'], false);
     console.log('✅ Monitor filters, log export, and AI verdict toggle verified');
+
+    // 10. Test Tag filtering combined with search & /api/nodes tags
+    console.log('\n[Test 10] Testing tag filtering combined with search and /api/nodes tags...');
+    const nodesApiRes = await simulateRequest('GET', '/plugin/multideploy/api/nodes');
+    assert.strictEqual(nodesApiRes.statusCode, 200);
+    const taggedNode = nodesApiRes.body.nodes.find(n => n._id === 'node//pharmacy_01');
+    assert(taggedNode && Array.isArray(taggedNode.tags) && taggedNode.tags.includes('1C_v2.5_ok'), '/api/nodes must return node tags');
+
+    ui.nodes = [
+        { _id: 'n1', name: 'г. Анапа - касса ИБ', meshid: 'm1', ip: '10.1.1.1', os: 'Windows', tags: ['Dahua', '1C'] },
+        { _id: 'n2', name: 'г. Анапа - касса 2', meshid: 'm1', ip: '10.1.1.2', os: 'Windows', tags: ['1C'] },
+        { _id: 'n3', name: 'г. Абинск - касса ИБ', meshid: 'm2', ip: '10.1.2.1', os: 'Windows', tags: [] }
+    ];
+    const availTags = ui.getAvailableTags();
+    assert.deepStrictEqual(availTags, ['1C', 'Dahua']);
+    const tagOptsHtml = ui.buildTagFilterOptions('no:Dahua');
+    assert(tagOptsHtml.includes('value="has:Dahua"') && tagOptsHtml.includes('value="no:Dahua"'));
+
+    // Combine tag filter with name search
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[0], 'all', 'has:Dahua', 'анапа'), true);
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[1], 'all', 'has:Dahua', 'анапа'), false);
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[1], 'all', 'no:Dahua', 'анапа'), true);
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[2], 'all', 'no:Dahua', 'анапа'), false); // doesn't match 'анапа'
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[2], 'all', '__no_tags__', 'абинск'), true);
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[0], 'all', '__has_any__', 'иб'), true);
+    assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[2], 'all', '__has_any__', 'иб'), false);
+    console.log('✅ Tag filtering + search combination verified');
 
     // Clean up test data dir
     try {

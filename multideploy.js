@@ -235,7 +235,8 @@ module.exports = function (parent) {
                             os: doc.os || 'Unknown',
                             osdesc: doc.osdesc || '',
                             ip: doc.ip || (wsagents && wsagents[doc._id] ? wsagents[doc._id].remoteAddress : ''),
-                            online: isOnline
+                            online: isOnline,
+                            tags: Array.isArray(doc.tags) ? doc.tags : []
                         };
                     });
                     var meshes = (rawMeshes || []).map(function (doc) {
@@ -260,7 +261,8 @@ module.exports = function (parent) {
                                     os: (ag.node && ag.node.os) || 'Unknown',
                                     osdesc: '',
                                     ip: ag.remoteAddress || '',
-                                    online: true
+                                    online: true,
+                                    tags: (ag.node && Array.isArray(ag.node.tags)) ? ag.node.tags : []
                                 });
                             }
                         }
@@ -1563,7 +1565,8 @@ module.exports = function (parent) {
                         os: osStr || 'Unknown',
                         osdesc: n.osdesc || n.desc || '',
                         ip: n.ip || (n.netif && n.netif[0] ? n.netif[0] : '') || '',
-                        online: isOnline
+                        online: isOnline,
+                        tags: Array.isArray(n.tags) ? n.tags.slice() : []
                     });
                 }
 
@@ -1663,6 +1666,7 @@ module.exports = function (parent) {
                                     map[n._id].online = n.online;
                                     if (n.ip && !map[n._id].ip) map[n._id].ip = n.ip;
                                     if (n.os && map[n._id].os === 'Unknown') map[n._id].os = n.os;
+                                    if (Array.isArray(n.tags)) map[n._id].tags = n.tags.slice();
                                 }
                             });
 
@@ -1675,6 +1679,7 @@ module.exports = function (parent) {
                             }
                         }
 
+                        self.populateTagFilter();
                         if (cb) cb();
                         self.filterNodes();
                     })
@@ -1782,11 +1787,14 @@ module.exports = function (parent) {
                             </div>
                         </div>
 
-                        <div class="md-filter-row">
-                            <select id="md-mesh-filter" class="md-select" style="flex: 1;" onchange="window.MultiDeployPlugin.filterNodes()">
+                        <div class="md-filter-row" style="flex-wrap: wrap;">
+                            <select id="md-mesh-filter" class="md-select" style="flex: 1; min-width: 150px;" onchange="window.MultiDeployPlugin.filterNodes()">
                                 ${meshOptions}
                             </select>
-                            <input type="text" id="md-search-filter" class="md-input" placeholder="Поиск по имени, ОС или IP..." style="flex: 1;" oninput="window.MultiDeployPlugin.filterNodes()" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            <select id="md-tag-filter" class="md-select" style="flex: 1; min-width: 165px;" onchange="window.MultiDeployPlugin.filterNodes()">
+                                ${self.buildTagFilterOptions()}
+                            </select>
+                            <input type="text" id="md-search-filter" class="md-input" placeholder="Поиск по имени, ОС, IP или тегу..." style="flex: 1.3; min-width: 180px;" oninput="window.MultiDeployPlugin.filterNodes()" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.selectAllOnline()">Только в сети</button>
                             <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.toggleSelectAll()">Все</button>
                             <button class="md-btn md-btn-secondary" title="Обновить список компьютеров" onclick="window.MultiDeployPlugin.loadNodes(function(){ window.MultiDeployPlugin.filterNodes(); })">🔄</button>
@@ -3210,11 +3218,14 @@ module.exports = function (parent) {
                 body.innerHTML = `
                     <div class="md-card">
                         <div class="md-section-title">1. Выбор целевых компьютеров</div>
-                        <div class="md-filter-row">
-                            <select id="md-mesh-filter" class="md-select" style="flex: 1;" onchange="window.MultiDeployPlugin.filterNodes()">
+                        <div class="md-filter-row" style="flex-wrap: wrap;">
+                            <select id="md-mesh-filter" class="md-select" style="flex: 1; min-width: 150px;" onchange="window.MultiDeployPlugin.filterNodes()">
                                 ${meshOptions}
                             </select>
-                            <input type="text" id="md-search-filter" class="md-input" placeholder="Поиск по имени или IP..." style="flex: 1;" oninput="window.MultiDeployPlugin.filterNodes()" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            <select id="md-tag-filter" class="md-select" style="flex: 1; min-width: 165px;" onchange="window.MultiDeployPlugin.filterNodes()">
+                                ${self.buildTagFilterOptions()}
+                            </select>
+                            <input type="text" id="md-search-filter" class="md-input" placeholder="Поиск по имени, IP или тегу..." style="flex: 1.3; min-width: 180px;" oninput="window.MultiDeployPlugin.filterNodes()" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.selectAllOnline()">Только в сети</button>
                             <button class="md-btn md-btn-secondary" onclick="window.MultiDeployPlugin.toggleSelectAll()">Все</button>
                             <button class="md-btn md-btn-secondary" title="Обновить список компьютеров" onclick="window.MultiDeployPlugin.loadNodes(function(){ window.MultiDeployPlugin.filterNodes(); })">🔄</button>
@@ -3413,10 +3424,83 @@ module.exports = function (parent) {
                 uploadNextChunk();
             },
 
+            getAvailableTags: function () {
+                var tagSet = {};
+                this.nodes.forEach(function (n) {
+                    if (Array.isArray(n.tags)) {
+                        n.tags.forEach(function (t) {
+                            var clean = String(t || '').trim();
+                            if (clean) tagSet[clean] = true;
+                        });
+                    }
+                });
+                return Object.keys(tagSet).sort(function (a, b) {
+                    return a.localeCompare(b, 'ru', { sensitivity: 'base' });
+                });
+            },
+
+            buildTagFilterOptions: function (selectedVal) {
+                var self = this;
+                var sel = selectedVal || 'all';
+                var tags = self.getAvailableTags();
+                function opt(val, label) {
+                    return '<option value="' + self.escapeHtml(val) + '"' + (sel === val ? ' selected' : '') + '>' + self.escapeHtml(label) + '</option>';
+                }
+                var html = opt('all', '🏷️ Все теги')
+                    + opt('__has_any__', '🏷️ Есть любой тег')
+                    + opt('__no_tags__', '🚫 Без тегов');
+                if (tags.length > 0) {
+                    html += '<optgroup label="Есть тег">';
+                    tags.forEach(function (t) { html += opt('has:' + t, '✅ Есть: ' + t); });
+                    html += '</optgroup><optgroup label="Нет тега">';
+                    tags.forEach(function (t) { html += opt('no:' + t, '🚫 Нет: ' + t); });
+                    html += '</optgroup>';
+                }
+                return html;
+            },
+
+            populateTagFilter: function () {
+                var el = document.getElementById('md-tag-filter');
+                if (!el) return;
+                var prev = el.value || 'all';
+                el.innerHTML = this.buildTagFilterOptions(prev);
+            },
+
+            nodeMatchesFilters: function (n, meshFilter, tagFilter, searchFilter) {
+                if (meshFilter && meshFilter !== 'all' && n.meshid !== meshFilter) return false;
+                var tags = Array.isArray(n.tags) ? n.tags : [];
+                if (tagFilter && tagFilter !== 'all') {
+                    if (tagFilter === '__has_any__') {
+                        if (tags.length === 0) return false;
+                    } else if (tagFilter === '__no_tags__') {
+                        if (tags.length > 0) return false;
+                    } else if (tagFilter.indexOf('has:') === 0) {
+                        var wantTag = tagFilter.slice(4);
+                        if (tags.indexOf(wantTag) === -1) return false;
+                    } else if (tagFilter.indexOf('no:') === 0) {
+                        var excludeTag = tagFilter.slice(3);
+                        if (tags.indexOf(excludeTag) !== -1) return false;
+                    }
+                }
+                if (searchFilter) {
+                    var q = String(searchFilter).toLowerCase();
+                    var text = ((n.name || '') + ' ' + (n.ip || '') + ' ' + (n.os || '') + ' ' + tags.join(' ')).toLowerCase();
+                    if (text.indexOf(q) === -1) return false;
+                }
+                return true;
+            },
+
+            getActiveNodeFilters: function () {
+                return {
+                    meshFilter: document.getElementById('md-mesh-filter') ? document.getElementById('md-mesh-filter').value : 'all',
+                    tagFilter: document.getElementById('md-tag-filter') ? document.getElementById('md-tag-filter').value : 'all',
+                    searchFilter: document.getElementById('md-search-filter') ? document.getElementById('md-search-filter').value.toLowerCase() : ''
+                };
+            },
+
             filterNodes: function () {
                 var self = this;
-                var meshFilter = document.getElementById('md-mesh-filter') ? document.getElementById('md-mesh-filter').value : 'all';
-                var searchFilter = document.getElementById('md-search-filter') ? document.getElementById('md-search-filter').value.toLowerCase() : '';
+                var f = self.getActiveNodeFilters();
                 var tbody = document.getElementById('md-nodes-tbody');
                 if (!tbody) return;
 
@@ -3424,11 +3508,7 @@ module.exports = function (parent) {
                 var visibleCount = 0;
 
                 self.nodes.forEach(function (n) {
-                    if (meshFilter !== 'all' && n.meshid !== meshFilter) return;
-                    if (searchFilter) {
-                        var text = (n.name + ' ' + (n.ip || '') + ' ' + (n.os || '')).toLowerCase();
-                        if (text.indexOf(searchFilter) === -1) return;
-                    }
+                    if (!self.nodeMatchesFilters(n, f.meshFilter, f.tagFilter, f.searchFilter)) return;
 
                     visibleCount++;
                     var checked = self.selectedNodes[n._id] ? 'checked' : '';
@@ -3442,12 +3522,21 @@ module.exports = function (parent) {
                     else if (osLow.indexOf('linux') !== -1 || osLow.indexOf('ubuntu') !== -1) osIcon = '🐧';
                     else if (osLow.indexOf('mac') !== -1) osIcon = '🍎';
 
+                    var tagsHtml = '';
+                    if (Array.isArray(n.tags) && n.tags.length > 0) {
+                        tagsHtml = '<div style="margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px;">' +
+                            n.tags.map(function (t) {
+                                return '<span class="md-badge md-badge-tagged" style="font-size: 10px; padding: 1px 6px;">🏷️ ' + self.escapeHtml(t) + '</span>';
+                            }).join('') +
+                            '</div>';
+                    }
+
                     html += `
                         <tr>
                             <td><input type="checkbox" ${checked} onchange="window.MultiDeployPlugin.toggleNode('${n._id}', this.checked)"></td>
-                            <td><strong>${osIcon} ${n.name}</strong></td>
-                            <td style="color: #94a3b8;">${n.osdesc || n.os}</td>
-                            <td style="color: #94a3b8; font-family: monospace;">${n.ip || '—'}</td>
+                            <td><strong>${osIcon} ${self.escapeHtml(n.name)}</strong>${tagsHtml}</td>
+                            <td style="color: #94a3b8;">${self.escapeHtml(n.osdesc || n.os)}</td>
+                            <td style="color: #94a3b8; font-family: monospace;">${self.escapeHtml(n.ip || '—')}</td>
                             <td>${statusBadge}</td>
                         </tr>
                     `;
@@ -3470,14 +3559,9 @@ module.exports = function (parent) {
 
             onMasterCheckbox: function (checked) {
                 var self = this;
-                var meshFilter = document.getElementById('md-mesh-filter') ? document.getElementById('md-mesh-filter').value : 'all';
-                var searchFilter = document.getElementById('md-search-filter') ? document.getElementById('md-search-filter').value.toLowerCase() : '';
+                var f = self.getActiveNodeFilters();
                 self.nodes.forEach(function (n) {
-                    if (meshFilter !== 'all' && n.meshid !== meshFilter) return;
-                    if (searchFilter) {
-                        var text = (n.name + ' ' + (n.ip || '') + ' ' + (n.os || '')).toLowerCase();
-                        if (text.indexOf(searchFilter) === -1) return;
-                    }
+                    if (!self.nodeMatchesFilters(n, f.meshFilter, f.tagFilter, f.searchFilter)) return;
                     if (checked) self.selectedNodes[n._id] = true;
                     else delete self.selectedNodes[n._id];
                 });
@@ -3486,10 +3570,10 @@ module.exports = function (parent) {
 
             selectAllOnline: function () {
                 var self = this;
-                var meshFilter = document.getElementById('md-mesh-filter') ? document.getElementById('md-mesh-filter').value : 'all';
+                var f = self.getActiveNodeFilters();
                 self.selectedNodes = {};
                 self.nodes.forEach(function (n) {
-                    if (n.online && (meshFilter === 'all' || n.meshid === meshFilter)) {
+                    if (n.online && self.nodeMatchesFilters(n, f.meshFilter, f.tagFilter, f.searchFilter)) {
                         self.selectedNodes[n._id] = true;
                     }
                 });
