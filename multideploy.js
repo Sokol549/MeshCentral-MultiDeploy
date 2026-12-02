@@ -1708,7 +1708,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.4.5</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.5.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2679,12 +2679,33 @@ module.exports = function (parent) {
                             }
 
                             // status === 'failed'
-                            if (job.selfHeal && node.attempts < maxAttempts) {
+                            node.attemptHistory = node.attemptHistory || [];
+                            node.attemptHistory.push({
+                                attempt: node.attempts,
+                                args: argsToUse,
+                                exit_code: w.exit_code,
+                                root_cause: verdict && verdict.root_cause,
+                                summary: verdict && verdict.summary
+                            });
+
+                            var aiDecision = (verdict && verdict.decision) ? verdict.decision : '';
+                            if (!aiDecision && verdict && (verdict.root_cause === 'prerequisite' || verdict.root_cause === 'permissions' || verdict.root_cause === 'antivirus' || verdict.root_cause === 'already_installed')) {
+                                aiDecision = 'stop_fail';
+                            }
+
+                            if (aiDecision === 'stop_fail') {
+                                self.addAiLog(node, '🛑 ИИ-Агент остановил повторные попытки: причина не устраняется сменой ключей (' + (verdict.root_cause || 'external') + ').');
+                            } else if (job.selfHeal && node.attempts < maxAttempts) {
                                 node.status = 'remediating';
-                                var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature);
-                                if (altArgs !== null && altArgs !== argsToUse) {
-                                    node.currentArgs = altArgs;
-                                    self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
+                                if (aiDecision === 'retry_same_args') {
+                                    node.currentArgs = argsToUse;
+                                    self.addAiLog(node, '🔁 ИИ-Агент решил повторить с теми же параметрами после подготовки узла: "' + argsToUse + '"');
+                                } else {
+                                    var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature);
+                                    if (altArgs !== null && altArgs !== argsToUse) {
+                                        node.currentArgs = altArgs;
+                                        self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
+                                    }
                                 }
                                 if (verdict && (verdict.root_cause === 'corrupted' || w.exit_code === -1)) {
                                     node.fileDelivered = false;
@@ -2930,12 +2951,14 @@ module.exports = function (parent) {
 
             getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature) {
                 var lower = (fileName || '').toLowerCase();
-                if (!lower.endsWith('.exe')) return null;
                 var tried = Array.isArray(triedArgs) ? triedArgs : [currentArgs];
+                if (verdict && verdict.decision === 'stop_fail') return null;
+                if (verdict && verdict.decision === 'retry_same_args') return currentArgs;
                 if (verdict && typeof verdict.alternative_args === 'string' && verdict.alternative_args.trim()) {
                     var suggested = verdict.alternative_args.trim();
                     if (tried.indexOf(suggested) === -1 && suggested !== currentArgs) return suggested;
                 }
+                if (!lower.endsWith('.exe')) return null;
                 if (detectedSignature && detectedSignature.args && tried.indexOf(detectedSignature.args) === -1) {
                     return detectedSignature.args;
                 }
@@ -2960,15 +2983,15 @@ module.exports = function (parent) {
 
                 function fallbackSummary() {
                     if (wrapperResult.status === 'installed') {
-                        return { summary: 'Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')', root_cause: null, alternative_args: null, remediation_cmd: null, recommendation: null };
+                        return { summary: 'Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')', root_cause: null, decision: null, alternative_args: null, remediation_cmd: null, recommendation: null };
                     }
                     if (wrapperResult.status === 'installed_reboot_required') {
-                        return { summary: 'Установлено (требуется перезагрузка, код 3010): ' + (wrapperResult.app_name || job.fileName), root_cause: null, alternative_args: null, remediation_cmd: null, recommendation: 'Перезагрузите компьютер для завершения установки.' };
+                        return { summary: 'Установлено (требуется перезагрузка, код 3010): ' + (wrapperResult.app_name || job.fileName), root_cause: null, decision: null, alternative_args: null, remediation_cmd: null, recommendation: 'Перезагрузите компьютер для завершения установки.' };
                     }
                     if (wrapperResult.status === 'retry_busy') {
-                        return { summary: 'Хост занят (код ' + wrapperResult.exit_code + '), требуется ожидание 45 сек и повтор.', root_cause: 'locked_file', alternative_args: null, remediation_cmd: null, recommendation: null };
+                        return { summary: 'Хост занят (код ' + wrapperResult.exit_code + '), требуется ожидание 45 сек и повтор.', root_cause: 'locked_file', decision: 'retry_same_args', alternative_args: null, remediation_cmd: null, recommendation: null };
                     }
-                    return { summary: 'Ошибка установки (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), root_cause: 'unknown', alternative_args: null, remediation_cmd: null, recommendation: 'Проверьте тип установщика и тихие ключи локально на тестовом ПК.' };
+                    return { summary: 'Ошибка установки (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), root_cause: 'unknown', decision: 'retry_new_args', alternative_args: null, remediation_cmd: null, recommendation: 'Проверьте тип установщика и тихие ключи локально на тестовом ПК.' };
                 }
 
                 return webPromise.then(function (webResults) {
@@ -2977,14 +3000,18 @@ module.exports = function (parent) {
                             {
                                 role: 'system',
                                 content: [
-                                    'Ты — опытный системный инженер и наблюдающий ИИ-агент MeshCentral. Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
+                                    'Ты — опытный системный инженер и автономный ИИ-агент развёртывания MeshCentral (для 1С, MSI, EXE, служебных утилит и любого ПО на Windows). Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
                                     'Жёсткие правила статусов:',
                                     '1) status == "installed": установка выполнена.',
                                     '2) status == "installed_reboot_required" (код 3010): установка успешна, НЕ перезапускать, требуется перезагрузка.',
-                                    '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами (макс. 3 попытки).',
-                                    '4) status == "failed": у тебя есть ПОЛНАЯ СВОБОДА технического анализа причины сбоя! Проанализируй exit_code, имя файла, currentArgs, triedArgs, detectedSignature, webSearchResults (из интернета), log_tail, raw_stdout_tail и attempt. Никогда не предлагай в alternative_args ключи, которые уже есть в triedArgs!',
-                                    'Если видишь, как безопасно подготовить узел перед повтором (например, остановить мешающий процесс приложения), укажи безопасную однострочную CMD/PowerShell команду в remediation_cmd (или null).',
-                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|unknown", "alternative_args": "альтернативные ключи для .exe или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
+                                    '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами.',
+                                    '4) status == "failed": у тебя ПОЛНАЯ СВОБОДА технического анализа причины сбоя и выбора дальнейшей стратегии (decision)!',
+                                    'Проанализируй exit_code, имя файла, currentArgs, triedArgs, attemptHistory, detectedSignature, webSearchResults, log_tail и raw_stdout_tail.',
+                                    'Выбери одно из трёх решений в поле "decision":',
+                                    '- "retry_new_args": если причина именно в неверных тихих ключах (wrong_args), укажи лучшие альтернативные ключи в "alternative_args" (НИКОГДА не повторяй ключи из triedArgs).',
+                                    '- "retry_same_args": если ключи правильные, но мешает локальное состояние на ПК (например, запущена 1С 1cv8.exe / ragent, занят файл, висит прошлый установщик, не хватает места в Temp, нужно остановить службу) — задай безопасную однострочную CMD/PowerShell команду подготовки в "remediation_cmd" и повтори с теми же ключами.',
+                                    '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо все разумные ключи уже исчерпаны).',
+                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
                                 ].join(' ')
                             },
                             {
@@ -2994,6 +3021,7 @@ module.exports = function (parent) {
                                     fileName: job.fileName,
                                     currentArgs: currentArgs,
                                     triedArgs: node.triedArgs || [],
+                                    attemptHistory: node.attemptHistory || [],
                                     detectedSignature: job.detectedSignature ? (job.detectedSignature.hint + ' (' + job.detectedSignature.args + ')') : null,
                                     webSearchResults: webResults,
                                     expectedName: job.expectedName || null,

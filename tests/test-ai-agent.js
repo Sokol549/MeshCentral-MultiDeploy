@@ -494,6 +494,25 @@ async function runTests() {
     assert.strictEqual(!!ui.selectedNodes['p7'], false, 'p7 lacks ИБ');
     console.log('✅ Smart pharmacy address parsing + "ИБ" must-contain filter verified');
 
+    // 12. Test AI Agent autonomous decision modes (stop_fail, retry_same_args, retry_new_args)
+    console.log('\n[Test 12] Testing AI Agent autonomous decision modes...');
+    assert.strictEqual(
+        ui.getNextAlternativeSilentArgs('dahua_monitor.exe', '--install --quiet', 1, { decision: 'stop_fail', root_cause: 'prerequisite' }, ['--install --quiet']),
+        null,
+        'stop_fail must not suggest alternative args'
+    );
+    assert.strictEqual(
+        ui.getNextAlternativeSilentArgs('1c_setup.msi', '/qn /norestart', 1, { decision: 'retry_same_args', root_cause: 'locked_file' }, ['/qn /norestart']),
+        '/qn /norestart',
+        'retry_same_args must preserve current args even for .msi'
+    );
+    assert.strictEqual(
+        ui.getNextAlternativeSilentArgs('1c_setup.msi', '/qn /norestart', 1, { decision: 'retry_new_args', alternative_args: '/qn ALLUSERS=1 /norestart' }, ['/qn /norestart']),
+        '/qn ALLUSERS=1 /norestart',
+        'retry_new_args must allow AI-suggested alternative_args even for .msi'
+    );
+    console.log('✅ AI Agent autonomous decision modes verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });
