@@ -356,6 +356,71 @@ async function runTests() {
     assert(Array.isArray(webSearchRes.results) && webSearchRes.results.length > 0, 'Expected at least 1 online result for AnyDesk');
     console.log('✅ Online search returned ' + webSearchRes.results.length + ' source(s) for "' + webSearchRes.query + '"');
 
+    // 9. Test Monitor Filters, Log Export (completed & failed), and AI Verdict expand/collapse
+    console.log('\n[Test 9] Testing monitor filters, log export, and AI verdict toggle...');
+    assert.strictEqual(typeof ui.matchesMonitorFilter, 'function');
+    assert.strictEqual(typeof ui.setMonitorFilter, 'function');
+    assert.strictEqual(typeof ui.buildExportLogText, 'function');
+    assert.strictEqual(typeof ui.toggleAiVerdict, 'function');
+
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'completed' }, 'completed'), true);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'failed' }, 'completed'), false);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'failed' }, 'failed'), true);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'uploading' }, 'progress'), true);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'verifying' }, 'progress'), true);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'completed' }, 'progress'), false);
+    assert.strictEqual(ui.matchesMonitorFilter({ status: 'failed' }, 'all'), true);
+
+    ui.setMonitorFilter('failed');
+    assert.strictEqual(ui.monitorFilter, 'failed');
+    ui.setMonitorFilter('failed'); // second click toggles back to 'all'
+    assert.strictEqual(ui.monitorFilter, 'all');
+
+    const mockJob = {
+        fileName: 'dahua_monitor.exe',
+        destPath: 'C:\\Temp',
+        tag: 'Dahua',
+        nodes: {
+            'node//ok_1': {
+                name: 'Аптека 1 — Касса',
+                ip: '10.0.0.1',
+                status: 'completed',
+                attempts: 1,
+                stageText: 'Установлено',
+                tagAdded: true,
+                aiVerdict: { summary: 'Установка подтверждена в реестре', confidence: 98 },
+                log: ['[10:00:01] Файл передан', '[10:00:15] Установка завершена (код 0)']
+            },
+            'node//fail_1': {
+                name: 'Аптека 2 — Касса ИБ',
+                ip: '10.0.0.2',
+                status: 'failed',
+                attempts: 3,
+                stageText: 'Установка не подтверждена (код 1)',
+                error: 'ValueError: Invalid target name',
+                exitCode: 1,
+                aiVerdict: { summary: 'Сбой после 3 попыток', confidence: 90 },
+                log: ['[10:01:00] Попытка 1', '[10:02:00] Ошибка exit_code=1']
+            }
+        }
+    };
+
+    const successLog = ui.buildExportLogText(mockJob, 'completed');
+    assert(successLog.includes('Аптека 1 — Касса'), 'Success log must contain completed node');
+    assert(!successLog.includes('Аптека 2 — Касса ИБ'), 'Success log must not contain failed node');
+    assert(successLog.includes('Установка завершена (код 0)'));
+
+    const failedLog = ui.buildExportLogText(mockJob, 'failed');
+    assert(failedLog.includes('Аптека 2 — Касса ИБ'), 'Failed log must contain failed node');
+    assert(!failedLog.includes('Аптека 1 — Касса'), 'Failed log must not contain completed node');
+    assert(failedLog.includes('Ошибка exit_code=1'));
+
+    ui.toggleAiVerdict(encodeURIComponent('node//fail_1'));
+    assert.strictEqual(ui.expandedVerdicts['node//fail_1'], true);
+    ui.toggleAiVerdict(encodeURIComponent('node//fail_1'));
+    assert.strictEqual(ui.expandedVerdicts['node//fail_1'], false);
+    console.log('✅ Monitor filters, log export, and AI verdict toggle verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });

@@ -1350,6 +1350,39 @@ module.exports = function (parent) {
             .md-ai-report-box h3 { margin-top: 0; color: #38bdf8; }
             .md-ai-report-box ul { margin: 8px 0; padding-left: 20px; }
             .md-ai-report-box li { margin-bottom: 4px; }
+            .md-stat-card {
+                background: #1e293b;
+                padding: 8px;
+                border-radius: 6px;
+                border: 2px solid transparent;
+                cursor: pointer;
+                transition: border-color 0.15s, background 0.15s, transform 0.1s;
+                user-select: none;
+            }
+            .md-stat-card:hover {
+                background: #273549;
+                border-color: #475569;
+            }
+            .md-stat-card.md-stat-active {
+                background: #263449;
+                border-color: #38bdf8;
+                box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+            }
+            .md-stat-card.md-stat-active[data-filter="progress"] { border-color: #60a5fa; }
+            .md-stat-card.md-stat-active[data-filter="completed"] { border-color: #34d399; }
+            .md-stat-card.md-stat-active[data-filter="failed"] { border-color: #f87171; }
+            .md-link-btn {
+                background: none;
+                border: none;
+                padding: 0;
+                margin-left: 4px;
+                color: #38bdf8;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                text-decoration: underline;
+            }
+            .md-link-btn:hover { color: #7dd3fc; }
             .md-dropzone {
                 border: 2px dashed #475569;
                 border-radius: 8px;
@@ -1443,8 +1476,11 @@ module.exports = function (parent) {
             nativeTransfers: {},
             pollTimer: null,
             currentTab: 'ai',
+            monitorFilter: 'all',
+            lastMonitorJob: null,
             nodeLoadError: null,
             expandedLogs: {},
+            expandedVerdicts: {},
             pluginSettings: null,
             pendingRequests: {},
 
@@ -3033,6 +3069,14 @@ module.exports = function (parent) {
                 }
             },
 
+            toggleAiVerdict: function (encodedNodeId) {
+                var nodeId = encodedNodeId;
+                try { nodeId = decodeURIComponent(encodedNodeId); } catch (e) {}
+                this.expandedVerdicts[nodeId] = !this.expandedVerdicts[nodeId];
+                var job = this.lastMonitorJob || this.nativeJob;
+                if (job) this.updateMonitorUI(job);
+            },
+
             copyAiReportToClipboard: function () {
                 var el = document.getElementById('md-ai-report-text');
                 if (!el) return;
@@ -3042,6 +3086,115 @@ module.exports = function (parent) {
                 }).catch(function () {
                     alert('Не удалось скопировать текст в буфер');
                 });
+            },
+
+            matchesMonitorFilter: function (nodeState, filter) {
+                var f = filter || this.monitorFilter || 'all';
+                if (f === 'all') return true;
+                if (f === 'completed') return nodeState.status === 'completed';
+                if (f === 'failed') return nodeState.status === 'failed';
+                if (f === 'progress') return nodeState.status !== 'completed' && nodeState.status !== 'failed';
+                return true;
+            },
+
+            setMonitorFilter: function (filter) {
+                var next = filter || 'all';
+                if (next !== 'all' && this.monitorFilter === next) {
+                    next = 'all';
+                }
+                this.monitorFilter = next;
+                var job = this.lastMonitorJob || this.nativeJob;
+                if (job) {
+                    this.updateMonitorUI(job);
+                }
+            },
+
+            buildExportLogText: function (job, category) {
+                if (!job || !job.nodes) return '';
+                var filter = (category === 'completed' || category === 'failed') ? category : 'all';
+                var titleMap = {
+                    completed: 'УСПЕШНО ЗАВЕРШЕННЫЕ',
+                    failed: 'ЗАВЕРШИВШИЕСЯ С ОШИБКОЙ',
+                    all: 'ВСЕ УЗЛЫ'
+                };
+                var lines = [];
+                lines.push('================================================================');
+                lines.push('MultiDeploy — Выгрузка логов (' + titleMap[filter] + ')');
+                lines.push('Файл: ' + (job.fileName || '—'));
+                lines.push('Назначение: ' + (job.destPath || 'По умолчанию'));
+                if (job.tag) lines.push('Тег MeshCentral: ' + job.tag);
+                lines.push('Дата выгрузки: ' + new Date().toLocaleString());
+                lines.push('================================================================');
+                lines.push('');
+
+                var matched = 0;
+                for (var nodeId in job.nodes) {
+                    var n = job.nodes[nodeId];
+                    if (!this.matchesMonitorFilter(n, filter)) continue;
+                    matched++;
+                    lines.push('----------------------------------------------------------------');
+                    lines.push('Компьютер: ' + (n.name || nodeId));
+                    lines.push('NodeID: ' + nodeId + (n.ip ? (' | IP: ' + n.ip) : ''));
+                    lines.push('Статус: ' + (n.status || '—') + ' | Попытка: ' + (n.attempts || 1));
+                    if (n.stageText) lines.push('Этап: ' + n.stageText);
+                    if (n.error) lines.push('Ошибка: ' + n.error);
+                    if (n.exitCode !== null && n.exitCode !== undefined) lines.push('Код выхода: ' + n.exitCode);
+                    if (n.tagAdded) lines.push('Тег: добавлен (' + (job.tag || '') + ')');
+                    if (n.rebootRequired) lines.push('Перезагрузка: требуется');
+                    if (n.aiVerdict && n.aiVerdict.summary) {
+                        lines.push('ИИ-Заключение: ' + n.aiVerdict.summary + (n.aiVerdict.confidence !== undefined ? (' (уверенность: ' + n.aiVerdict.confidence + '%)') : ''));
+                    }
+                    if (Array.isArray(n.log) && n.log.length > 0) {
+                        lines.push('Подробный журнал:');
+                        for (var i = 0; i < n.log.length; i++) {
+                            lines.push('  ' + n.log[i]);
+                        }
+                    } else {
+                        lines.push('Подробный журнал: (пусто)');
+                    }
+                    lines.push('');
+                }
+
+                if (matched === 0) {
+                    lines.push('Нет компьютеров в выбранной категории.');
+                } else {
+                    lines.push('================================================================');
+                    lines.push('Итого компьютеров в выгрузке: ' + matched);
+                }
+                return lines.join('\r\n');
+            },
+
+            exportMonitorLogs: function (category) {
+                var job = this.lastMonitorJob || this.nativeJob;
+                if (!job || !job.nodes) {
+                    alert('Нет данных о задаче для выгрузки.');
+                    return;
+                }
+                var count = 0;
+                for (var nid in job.nodes) {
+                    if (this.matchesMonitorFilter(job.nodes[nid], category)) count++;
+                }
+                if (count === 0) {
+                    alert(category === 'completed' ? 'Нет успешно завершённых компьютеров для выгрузки.' : 'Нет компьютеров с ошибками для выгрузки.');
+                    return;
+                }
+                var content = this.buildExportLogText(job, category);
+                var safeBase = String(job.fileName || 'deploy').replace(/[^a-zA-Z0-9._-]+/g, '_');
+                var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+                var suffix = category === 'completed' ? 'success' : (category === 'failed' ? 'failed' : 'all');
+                var downloadName = 'multideploy_' + safeBase + '_' + suffix + '_' + stamp + '.log';
+
+                var blob = new Blob(['\uFEFF' + content], { type: 'text/plain;charset=utf-8' });
+                var url = URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = downloadName;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(function () {
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                }, 100);
             },
 
             renderNewTab: function () {
@@ -3758,6 +3911,8 @@ module.exports = function (parent) {
                     return;
                 }
 
+                self.monitorFilter = 'all';
+
                 body.innerHTML = `
                     <div class="md-card">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
@@ -3771,19 +3926,19 @@ module.exports = function (parent) {
                             <div class="md-progress-bar-fill" id="md-overall-progress" style="width: 0%;"></div>
                         </div>
                         <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; text-align: center;">
-                            <div style="background: #1e293b; padding: 8px; border-radius: 6px;">
+                            <div class="md-stat-card md-stat-active" id="md-filter-all" data-filter="all" title="Показать все компьютеры" onclick="window.MultiDeployPlugin.setMonitorFilter('all')">
                                 <div style="font-size: 11px; color: #94a3b8;">ВСЕГО</div>
                                 <div style="font-size: 18px; font-weight: 700;" id="md-stat-total">0</div>
                             </div>
-                            <div style="background: #1e293b; padding: 8px; border-radius: 6px;">
+                            <div class="md-stat-card" id="md-filter-progress" data-filter="progress" title="Показать только компьютеры в процессе" onclick="window.MultiDeployPlugin.setMonitorFilter('progress')">
                                 <div style="font-size: 11px; color: #60a5fa;">В ПРОЦЕССЕ</div>
                                 <div style="font-size: 18px; font-weight: 700; color: #60a5fa;" id="md-stat-progress">0</div>
                             </div>
-                            <div style="background: #1e293b; padding: 8px; border-radius: 6px;">
+                            <div class="md-stat-card" id="md-filter-completed" data-filter="completed" title="Показать только успешные" onclick="window.MultiDeployPlugin.setMonitorFilter('completed')">
                                 <div style="font-size: 11px; color: #34d399;">УСПЕШНО</div>
                                 <div style="font-size: 18px; font-weight: 700; color: #34d399;" id="md-stat-success">0</div>
                             </div>
-                            <div style="background: #1e293b; padding: 8px; border-radius: 6px;">
+                            <div class="md-stat-card" id="md-filter-failed" data-filter="failed" title="Показать только с ошибками" onclick="window.MultiDeployPlugin.setMonitorFilter('failed')">
                                 <div style="font-size: 11px; color: #f87171;">ОШИБКИ</div>
                                 <div style="font-size: 18px; font-weight: 700; color: #f87171;" id="md-stat-failed">0</div>
                             </div>
@@ -3791,7 +3946,20 @@ module.exports = function (parent) {
                     </div>
 
                     <div class="md-card">
-                        <div class="md-section-title">Состояние по компьютерам в реальном времени</div>
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+                            <div style="display: flex; align-items: center; gap: 10px;">
+                                <div class="md-section-title" style="margin-bottom: 0;">Состояние по компьютерам в реальном времени</div>
+                                <span id="md-monitor-filter-info" style="font-size: 12px; color: #38bdf8;"></span>
+                            </div>
+                            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.exportMonitorLogs('completed')" title="Скачать лог всех успешно завершившихся компьютеров">
+                                    📥 Лог успешных
+                                </button>
+                                <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.exportMonitorLogs('failed')" title="Скачать лог всех компьютеров с ошибками для анализа">
+                                    📥 Лог ошибок
+                                </button>
+                            </div>
+                        </div>
                         <div class="md-nodes-table-wrap" style="max-height: 280px;">
                             <table class="md-table">
                                 <thead>
@@ -3858,6 +4026,7 @@ module.exports = function (parent) {
 
             updateMonitorUI: function (job) {
                 var self = this;
+                self.lastMonitorJob = job;
                 var fnEl = document.getElementById('md-job-filename');
                 if (!fnEl) return;
 
@@ -3936,14 +4105,28 @@ module.exports = function (parent) {
                             badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
                         }
 
-                        var stageOrVerdict = (n.aiVerdict && n.aiVerdict.summary) 
-                            ? n.aiVerdict.summary 
-                            : (n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.stageText || n.status));
+                        if (!self.matchesMonitorFilter(n)) continue;
+
+                        var rawSummary = (n.aiVerdict && n.aiVerdict.summary)
+                            ? String(n.aiVerdict.summary)
+                            : (n.error ? String(n.error) : String(n.stageText || n.status || ''));
+                        var isErrSummary = !(n.aiVerdict && n.aiVerdict.summary) && !!n.error;
+                        var isVerdictExpanded = !!self.expandedVerdicts[nodeId];
+                        var shortLimit = 95;
+                        var encodedNid = encodeURIComponent(nodeId);
+                        var stageOrVerdict = '';
+                        if (rawSummary.length > shortLimit) {
+                            var displayTxt = isVerdictExpanded ? rawSummary : (rawSummary.slice(0, shortLimit).trim() + '…');
+                            var toggleLabel = isVerdictExpanded ? 'Свернуть' : 'Подробнее';
+                            stageOrVerdict = '<span style="' + (isErrSummary ? 'color: #f87171;' : '') + '">' + self.escapeHtml(displayTxt) + '</span> ' +
+                                '<button type="button" class="md-link-btn" onclick="window.MultiDeployPlugin.toggleAiVerdict(\'' + encodedNid + '\')">' + toggleLabel + '</button>';
+                        } else {
+                            stageOrVerdict = '<span style="' + (isErrSummary ? 'color: #f87171;' : '') + '">' + self.escapeHtml(rawSummary) + '</span>';
+                        }
 
                         var isLogExpanded = (self.activeLogNodeId === nodeId) || !!self.expandedLogs[nodeId];
                         var logCount = (n.log && n.log.length) || 0;
                         var logBtnText = isLogExpanded ? '🔽 Скрыть лог' : ('📜 Лог (' + logCount + ')');
-                        var encodedNid = encodeURIComponent(nodeId);
 
                         rowsHtml += `
                             <tr>
@@ -3985,6 +4168,8 @@ module.exports = function (parent) {
                             badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
                         }
 
+                        if (!self.matchesMonitorFilter(n)) continue;
+
                         var speedText = n.speed ? (self.formatBytes(n.speed) + '/с') : '—';
                         var errorOrResult = n.error ? ('<span style="color: #f87171;">' + n.error + '</span>') : (n.exitCode !== null ? ('Код выхода: ' + n.exitCode) : '—');
 
@@ -4007,7 +4192,27 @@ module.exports = function (parent) {
                     }
                 }
 
-                if (tbody) tbody.innerHTML = rowsHtml;
+                if (tbody) {
+                    tbody.innerHTML = rowsHtml || '<tr><td colspan="6" style="text-align: center; color: #94a3b8; padding: 16px;">Нет компьютеров в выбранной категории</td></tr>';
+                }
+
+                var activeFilter = self.monitorFilter || 'all';
+                ['all', 'progress', 'completed', 'failed'].forEach(function (key) {
+                    var card = document.getElementById('md-filter-' + key);
+                    if (card) {
+                        if (key === activeFilter) card.classList.add('md-stat-active');
+                        else card.classList.remove('md-stat-active');
+                    }
+                });
+                var filterInfoEl = document.getElementById('md-monitor-filter-info');
+                if (filterInfoEl) {
+                    if (activeFilter === 'all') {
+                        filterInfoEl.innerHTML = '';
+                    } else {
+                        var fLabels = { progress: 'В процессе', completed: 'Успешно', failed: 'Ошибки' };
+                        filterInfoEl.innerHTML = 'Фильтр: <strong>' + (fLabels[activeFilter] || activeFilter) + '</strong> <button type="button" class="md-link-btn" onclick="window.MultiDeployPlugin.setMonitorFilter(\'all\')">Сбросить</button>';
+                    }
+                }
 
                 var overallPct = totalBytesTarget > 0 ? Math.round((totalBytesDone / totalBytesTarget) * 100) : 0;
                 if (successCount === job.totalCount) overallPct = 100;
