@@ -1775,11 +1775,19 @@ module.exports = function (parent) {
                         </div>
                         <div style="margin-bottom: 12px; background: #0f172a; border: 1px dashed #38bdf8; border-radius: 8px; padding: 12px;">
                             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                                <label style="font-size: 12px; font-weight: 600; color: #38bdf8;">📋 Вставьте список аптек / компьютеров (по номерам, именам или IP):</label>
-                                <span style="font-size: 11px; color: #64748b;">через запятую или построчно</span>
+                                <label style="font-size: 12px; font-weight: 600; color: #38bdf8;">📋 Вставьте список аптек / компьютеров (по номерам, адресам, именам или IP):</label>
+                                <span style="font-size: 11px; color: #64748b;">через «;» или построчно (или через «,»)</span>
                             </div>
-                            <textarea id="md-ai-targets-text" class="md-input" style="width: 100%; height: 50px; resize: vertical; font-family: monospace; font-size: 12px; box-sizing: border-box;" placeholder="Например: Аптека 12, Аптека 45, 10.12.34.56, касса 1, касса 2" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();"></textarea>
-                            <div style="margin-top: 8px; display: flex; gap: 10px; align-items: center;">
+                            <textarea id="md-ai-targets-text" class="md-input" style="width: 100%; height: 54px; resize: vertical; font-family: monospace; font-size: 12px; box-sizing: border-box;" placeholder="Например: Михайловск — ул. Ленина, 198; Ставрополь — ул. Серова, 486/1; мкр. Любимово, 2" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();"></textarea>
+                            <div style="margin-top: 8px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                                <div style="display: flex; align-items: center; gap: 6px;">
+                                    <label for="md-ai-must-contain" style="font-size: 12px; color: #cbd5e1; white-space: nowrap;">Обязательно в названии:</label>
+                                    <input type="text" id="md-ai-must-contain" class="md-input" placeholder="Например: ИБ" style="width: 130px; padding: 4px 8px; font-size: 12px;" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                                </div>
+                                <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #94a3b8; cursor: pointer;">
+                                    <input type="checkbox" id="md-ai-apply-filters" style="width: 14px; height: 14px;">
+                                    <span>Учитывать фильтр группы/тегов</span>
+                                </label>
                                 <button class="md-btn md-btn-secondary" style="font-size: 12px; padding: 5px 12px;" onclick="window.MultiDeployPlugin.selectNodesByPharmacyText()">
                                     🔍 Выделить указанные аптеки в списке
                                 </button>
@@ -1931,38 +1939,83 @@ module.exports = function (parent) {
                 self.filterNodes();
             },
 
+            parsePharmacyTokens: function (raw) {
+                var clean = String(raw || '').trim();
+                if (!clean) return [];
+                var sep = /[\r\n;]+/.test(clean) ? /[\r\n;]+/ : /[,]+/;
+                return clean.split(sep).map(function (t) { return t.trim(); }).filter(function (t) { return t.length > 0; });
+            },
+
+            matchNodeToPharmacyToken: function (n, token) {
+                function norm(s) {
+                    return String(s || '').toLowerCase().replace(/ё/g, 'е');
+                }
+                var nName = norm(n.name);
+                var nIp = norm(n.ip);
+                var nId = norm(n._id);
+                var tLow = norm(token);
+
+                if (nName.indexOf(tLow) !== -1 || nIp.indexOf(tLow) !== -1 || nId.indexOf(tLow) !== -1) return true;
+                if (/^\d+$/.test(tLow)) {
+                    var numReg = new RegExp('(^|[^0-9])' + tLow + '([^0-9]|$)', 'i');
+                    return numReg.test(nName);
+                }
+
+                var stopWords = {
+                    'г': 1, 'ул': 1, 'д': 1, 'с': 1, 'п': 1, 'ст': 1, 'пос': 1,
+                    'пер': 1, 'пр': 1, 'мкр': 1, 'к': 1, 'корп': 1, 'стр': 1,
+                    'пом': 1, 'лит': 1, 'дом': 1, 'улица': 1, 'город': 1, 'село': 1
+                };
+                var parts = tLow.split(/[\s,;.\-—–()]+/).filter(function (p) {
+                    if (!p) return false;
+                    if (stopWords[p]) return false;
+                    if (/^\d+$/.test(p)) return true;
+                    return p.length >= 2;
+                });
+                if (parts.length === 0) return false;
+
+                return parts.every(function (part) {
+                    if (/^\d+$/.test(part)) {
+                        var reg = new RegExp('(^|[^0-9])' + part + '([^0-9]|$)', 'i');
+                        return reg.test(nName);
+                    }
+                    return nName.indexOf(part) !== -1;
+                });
+            },
+
             selectNodesByPharmacyText: function () {
                 var self = this;
                 var textEl = document.getElementById('md-ai-targets-text');
+                var mustEl = document.getElementById('md-ai-must-contain');
+                var applyFiltersEl = document.getElementById('md-ai-apply-filters');
                 var statusEl = document.getElementById('md-ai-match-status');
                 if (!textEl) return;
 
                 var raw = textEl.value.trim();
-                if (!raw) {
-                    if (statusEl) statusEl.innerText = 'Введите номера или названия аптек';
+                var mustContain = mustEl ? mustEl.value.trim().toLowerCase().replace(/ё/g, 'е') : '';
+                var applyFilters = !!(applyFiltersEl && applyFiltersEl.checked);
+                var activeFilters = applyFilters ? self.getActiveNodeFilters() : null;
+
+                if (!raw && !mustContain) {
+                    if (statusEl) statusEl.innerText = 'Введите номера/названия аптек или фильтр названия';
                     return;
                 }
 
-                var tokens = raw.split(/[\r\n,;]+/).map(function (t) { return t.trim(); }).filter(function (t) { return t.length > 0; });
-                if (tokens.length === 0) return;
-
+                var tokens = raw ? self.parsePharmacyTokens(raw) : [];
                 var matchedCount = 0;
                 var onlineCount = 0;
                 self.selectedNodes = {};
 
                 self.nodes.forEach(function (n) {
-                    var nName = (n.name || '').toLowerCase();
-                    var nIp = (n.ip || '').toLowerCase();
-                    var nId = (n._id || '').toLowerCase();
-
-                    var isMatched = tokens.some(function (token) {
-                        var tLow = token.toLowerCase();
-                        if (nName.indexOf(tLow) !== -1 || nIp.indexOf(tLow) !== -1 || nId.indexOf(tLow) !== -1) return true;
-                        if (/^\d+$/.test(tLow)) {
-                            var reg = new RegExp('(^|[^0-9])' + tLow + '([^0-9]|$)', 'i');
-                            return reg.test(nName);
-                        }
-                        return false;
+                    if (activeFilters && !self.nodeMatchesFilters(n, activeFilters.meshFilter, activeFilters.tagFilter, activeFilters.searchFilter)) {
+                        return;
+                    }
+                    var nNameNorm = String(n.name || '').toLowerCase().replace(/ё/g, 'е');
+                    if (mustContain && nNameNorm.indexOf(mustContain) === -1) {
+                        return;
+                    }
+                    var isMatched = (tokens.length === 0) ? true : tokens.some(function (token) {
+                        return self.matchNodeToPharmacyToken(n, token);
                     });
 
                     if (isMatched) {

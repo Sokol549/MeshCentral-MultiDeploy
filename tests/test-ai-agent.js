@@ -453,6 +453,47 @@ async function runTests() {
     assert.strictEqual(ui.nodeMatchesFilters(ui.nodes[2], 'all', '__has_any__', 'иб'), false);
     console.log('✅ Tag filtering + search combination verified');
 
+    // 11. Test smart pharmacy list parsing (semicolon-separated addresses) + must-contain filter ("ИБ")
+    console.log('\n[Test 11] Testing smart pharmacy address list parsing & must-contain filter...');
+    const sampleList = 'Михайловск — ул. Ленина, 198; Серова, 486/1; мкр. Любимово, 2; Адмирала Крузенштерна, 6, к. 3; Будённовск — ул. Чехова, 197.';
+    const parsedTokens = ui.parsePharmacyTokens(sampleList);
+    assert.strictEqual(parsedTokens.length, 5, 'Semicolon-separated addresses must not be split on commas');
+
+    const pharmacyTestNodes = [
+        { _id: 'p1', name: 'г. Михайловск, ул. Ленина, д. 198 - касса ИБ', ip: '10.0.1.1', online: true },
+        { _id: 'p2', name: 'г. Михайловск, ул. Ленина, д. 198 - касса 2', ip: '10.0.1.2', online: true },
+        { _id: 'p3', name: 'г. Анапа, ул. Ленина, д. 180 - касса ИБ', ip: '10.0.1.3', online: true },
+        { _id: 'p4', name: 'г. Краснодар, мкр. Любимово, д. 2 - касса ИБ', ip: '10.0.1.4', online: true },
+        { _id: 'p5', name: 'г. Краснодар, ул. Адмирала Крузенштерна, д. 6, корп. 3 - касса ИБ', ip: '10.0.1.5', online: true },
+        { _id: 'p6', name: 'г. Буденновск, ул. Чехова, д. 197 - касса ИБ', ip: '10.0.1.6', online: true },
+        { _id: 'p7', name: 'г. Ставрополь, ул. Серова, д. 486/1 - касса 1', ip: '10.0.1.7', online: true }
+    ];
+    ui.nodes = pharmacyTestNodes;
+
+    // Mock DOM elements for selectNodesByPharmacyText
+    const origGetEl = global.document.getElementById;
+    const mockStatusEl = { innerText: '' };
+    global.document.getElementById = function (id) {
+        if (id === 'md-ai-targets-text') return { value: sampleList };
+        if (id === 'md-ai-must-contain') return { value: 'ИБ' };
+        if (id === 'md-ai-apply-filters') return { checked: false };
+        if (id === 'md-ai-match-status') return mockStatusEl;
+        return origGetEl ? origGetEl(id) : null;
+    };
+
+    ui.selectNodesByPharmacyText();
+    global.document.getElementById = origGetEl;
+
+    // Must select p1, p4, p5, p6; must NOT select p2 (no ИБ), p3 (Anapa != Mikhaylovsk), p7 (no ИБ)
+    assert.strictEqual(!!ui.selectedNodes['p1'], true, 'p1 must be selected');
+    assert.strictEqual(!!ui.selectedNodes['p2'], false, 'p2 lacks ИБ');
+    assert.strictEqual(!!ui.selectedNodes['p3'], false, 'p3 is Anapa, not Mikhaylovsk');
+    assert.strictEqual(!!ui.selectedNodes['p4'], true, 'p4 (Любимово, 2) must be selected');
+    assert.strictEqual(!!ui.selectedNodes['p5'], true, 'p5 (Крузенштерна 6 к 3) must be selected');
+    assert.strictEqual(!!ui.selectedNodes['p6'], true, 'p6 (Буденновск ё/е) must be selected');
+    assert.strictEqual(!!ui.selectedNodes['p7'], false, 'p7 lacks ИБ');
+    console.log('✅ Smart pharmacy address parsing + "ИБ" must-contain filter verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });
