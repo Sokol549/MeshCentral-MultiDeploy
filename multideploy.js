@@ -1708,7 +1708,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.5.1</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.5.2</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2667,6 +2667,12 @@ module.exports = function (parent) {
                                 return self.onAiNodeSuccess(job, nodeId, true);
                             }
 
+                            if (self.canAiConfirmInstalled(w, verdict)) {
+                                self.addAiLog(node, '✅ ИИ-Агент подтвердил успешную установку/обновление по журналу установщика (код ' + w.exit_code + ').');
+                                if (w.exit_code === 3010) node.rebootRequired = true;
+                                return self.onAiNodeSuccess(job, nodeId, w.exit_code === 3010);
+                            }
+
                             if (w.status === 'retry_busy') {
                                 if (job.selfHeal && node.attempts < maxAttempts) {
                                     node.status = 'remediating';
@@ -2961,6 +2967,11 @@ module.exports = function (parent) {
                 });
             },
 
+            canAiConfirmInstalled: function (wrapperResult, verdict) {
+                if (!wrapperResult || !verdict || verdict.decision !== 'confirm_installed') return false;
+                return wrapperResult.exit_code === 0 || wrapperResult.exit_code === 3010;
+            },
+
             getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature, upgradeMode, exitCode) {
                 var lower = (fileName || '').toLowerCase();
                 var tried = Array.isArray(triedArgs) ? triedArgs : [currentArgs];
@@ -3016,19 +3027,20 @@ module.exports = function (parent) {
                             {
                                 role: 'system',
                                 content: [
-                                    'Ты — опытный системный инженер и автономный ИИ-агент развёртывания MeshCentral (для 1С, MSI, EXE, служебных утилит и любого ПО на Windows). Запрещено угадывать факт установки: успешность определяет ТОЛЬКО RESULT_JSON.installed от PowerShell-враппера.',
-                                    'Жёсткие правила статусов:',
-                                    '1) status == "installed": установка выполнена.',
+                                    'Ты — опытный системный инженер и автономный ИИ-агент развёртывания MeshCentral (для 1С, MSI, EXE, служебных утилит и любого ПО на Windows).',
+                                    'Правила статусов:',
+                                    '1) status == "installed": установка выполнена и подтверждена враппером.',
                                     '2) status == "installed_reboot_required" (код 3010): установка успешна, НЕ перезапускать, требуется перезагрузка.',
                                     '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами.',
-                                    '4) status == "failed": у тебя ПОЛНАЯ СВОБОДА технического анализа причины сбоя и выбора дальнейшей стратегии (decision)!',
-                                    'Проанализируй exit_code, имя файла, currentArgs, triedArgs, attemptHistory, detectedSignature, webSearchResults, log_tail и raw_stdout_tail.',
-                                    'Выбери одно из трёх решений в поле "decision":',
+                                    '4) status == "failed": враппер не нашёл новой записи в Uninstall/Services (например, утилита не пишет в Uninstall или это обновление поверх старой версии с той же DisplayVersion), либо произошла реальная ошибка. У тебя ПОЛНАЯ СВОБОДА технического анализа!',
+                                    'Проанализируй exit_code, имя файла, currentArgs, triedArgs, attemptHistory, upgradeMode, detectedSignature, webSearchResults, log_tail.',
+                                    'Выбери одно из четырёх решений в поле "decision":',
+                                    '- "confirm_installed": ТОЛЬКО если exit_code == 0 (или 3010) И в log_tail есть явное прямое подтверждение от самой программы, что установка/обновление/интеграция успешно выполнена (и нет ошибок, exception, Invalid target name, failed). Используй это для утилит без записи в Uninstall или обновлений поверх старой версии!',
                                     '- "retry_new_args": если причина именно в неверных тихих ключах (wrong_args), укажи лучшие альтернативные ключи в "alternative_args" (НИКОГДА не повторяй ключи из triedArgs).',
                                     '- "retry_same_args": если ключи правильные, но мешает локальное состояние на ПК (например, запущена 1С 1cv8.exe / ragent, занят файл, висит прошлый установщик, не хватает места в Temp, нужно остановить службу) — задай безопасную однострочную CMD/PowerShell команду подготовки в "remediation_cmd" и повтори с теми же ключами.',
                                     '- Если upgradeMode == true и установщик остановился из-за уже установленной старой версии (код 1638, "already installed", "уже установлена"), НЕ останавливайся! Либо выбери "retry_new_args" с параметрами переустановки (для .msi: "/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart"), либо выбери "retry_same_args" и в "remediation_cmd" тихо удали старую версию через реестр Uninstall (msiexec /x {GUID} /qn /norestart или QuietUninstallString) по expectedName/имени программы перед повтором.',
                                     '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо уже установлена при upgradeMode == false).',
-                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
+                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "confirm_installed|retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
                                 ].join(' ')
                             },
                             {

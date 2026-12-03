@@ -527,6 +527,14 @@ async function runTests() {
     );
     console.log('✅ upgradeMode MSI 1638 / already_installed handling verified');
 
+    // 14. Test canAiConfirmInstalled (portable tools & in-place upgrades with exit_code 0/3010)
+    console.log('\n[Test 14] Testing canAiConfirmInstalled...');
+    assert.strictEqual(ui.canAiConfirmInstalled({ exit_code: 0, installed: false }, { decision: 'confirm_installed' }), true);
+    assert.strictEqual(ui.canAiConfirmInstalled({ exit_code: 3010, installed: false }, { decision: 'confirm_installed' }), true);
+    assert.strictEqual(ui.canAiConfirmInstalled({ exit_code: 1, installed: false }, { decision: 'confirm_installed' }), false, 'Must not confirm when exit_code != 0 and != 3010');
+    assert.strictEqual(ui.canAiConfirmInstalled({ exit_code: 0, installed: false }, { decision: 'stop_fail' }), false);
+    console.log('✅ canAiConfirmInstalled verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });
