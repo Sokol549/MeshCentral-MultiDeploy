@@ -513,6 +513,20 @@ async function runTests() {
     );
     console.log('✅ AI Agent autonomous decision modes verified');
 
+    // 13. Test upgradeMode handling for MSI 1638 / already_installed
+    console.log('\n[Test 13] Testing upgradeMode handling for already_installed / 1638...');
+    assert.strictEqual(
+        ui.getNextAlternativeSilentArgs('1c_setup.msi', '/qn /norestart', 1, { decision: 'stop_fail', root_cause: 'already_installed' }, ['/qn /norestart'], null, false, 1638),
+        null,
+        'Without upgradeMode, already_installed must stop'
+    );
+    assert.strictEqual(
+        ui.getNextAlternativeSilentArgs('1c_setup.msi', '/qn /norestart', 1, { decision: 'stop_fail', root_cause: 'already_installed' }, ['/qn /norestart'], null, true, 1638),
+        '/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart',
+        'With upgradeMode=true and MSI 1638, must suggest REINSTALL=ALL REINSTALLMODE=vomus'
+    );
+    console.log('✅ upgradeMode MSI 1638 / already_installed handling verified');
+
     // Clean up test data dir
     try {
         fs.rmSync(testDataDir, { recursive: true, force: true });

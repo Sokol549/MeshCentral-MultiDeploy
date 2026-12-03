@@ -1708,7 +1708,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.5.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.5.1</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -1922,6 +1922,13 @@ module.exports = function (parent) {
                                 <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
                                     <input type="checkbox" id="md-ai-autoclean" checked style="width: 16px; height: 16px;">
                                     <span><strong>Автоматическая очистка</strong> (удалять установочный файл с удаленного ПК после подтверждения успеха)</span>
+                                </label>
+                            </div>
+
+                            <div style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
+                                <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
+                                    <input type="checkbox" id="md-ai-upgrade-mode" style="width: 16px; height: 16px;">
+                                    <span><strong>Режим обновления поверх старой версии</strong> (при конфликте версий / коде 1638 — удалять старую версию или принудительно переустанавливать)</span>
                                 </label>
                             </div>
                         </div>
@@ -2451,6 +2458,7 @@ module.exports = function (parent) {
                 var selfHeal = document.getElementById('md-ai-self-heal').checked;
                 var maxRetries = parseInt(document.getElementById('md-ai-max-retries').value) || 2;
                 var autoClean = document.getElementById('md-ai-autoclean').checked;
+                var upgradeMode = !!(document.getElementById('md-ai-upgrade-mode') && document.getElementById('md-ai-upgrade-mode').checked);
                 var concurrency = parseInt(document.getElementById('md-ai-concurrency').value) || 3;
 
                 var job = {
@@ -2473,6 +2481,7 @@ module.exports = function (parent) {
                     selfHeal: selfHeal,
                     maxRetries: maxRetries,
                     autoClean: autoClean,
+                    upgradeMode: upgradeMode,
                     maxConcurrent: Math.max(1, Math.min(concurrency, 10)),
                     activeTransfers: 0,
                     totalCount: targetIds.length,
@@ -2689,8 +2698,11 @@ module.exports = function (parent) {
                             });
 
                             var aiDecision = (verdict && verdict.decision) ? verdict.decision : '';
-                            if (!aiDecision && verdict && (verdict.root_cause === 'prerequisite' || verdict.root_cause === 'permissions' || verdict.root_cause === 'antivirus' || verdict.root_cause === 'already_installed')) {
+                            if (!aiDecision && verdict && (verdict.root_cause === 'prerequisite' || verdict.root_cause === 'permissions' || verdict.root_cause === 'antivirus' || (verdict.root_cause === 'already_installed' && !job.upgradeMode))) {
                                 aiDecision = 'stop_fail';
+                            }
+                            if (job.upgradeMode && (w.exit_code === 1638 || (verdict && verdict.root_cause === 'already_installed')) && aiDecision === 'stop_fail') {
+                                aiDecision = (verdict && verdict.alternative_args) ? 'retry_new_args' : 'retry_same_args';
                             }
 
                             if (aiDecision === 'stop_fail') {
@@ -2701,7 +2713,7 @@ module.exports = function (parent) {
                                     node.currentArgs = argsToUse;
                                     self.addAiLog(node, '🔁 ИИ-Агент решил повторить с теми же параметрами после подготовки узла: "' + argsToUse + '"');
                                 } else {
-                                    var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature);
+                                    var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature, job.upgradeMode, w.exit_code);
                                     if (altArgs !== null && altArgs !== argsToUse) {
                                         node.currentArgs = altArgs;
                                         self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
@@ -2949,14 +2961,18 @@ module.exports = function (parent) {
                 });
             },
 
-            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature) {
+            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature, upgradeMode, exitCode) {
                 var lower = (fileName || '').toLowerCase();
                 var tried = Array.isArray(triedArgs) ? triedArgs : [currentArgs];
-                if (verdict && verdict.decision === 'stop_fail') return null;
+                if (verdict && verdict.decision === 'stop_fail' && !(upgradeMode && (exitCode === 1638 || verdict.root_cause === 'already_installed'))) return null;
                 if (verdict && verdict.decision === 'retry_same_args') return currentArgs;
                 if (verdict && typeof verdict.alternative_args === 'string' && verdict.alternative_args.trim()) {
                     var suggested = verdict.alternative_args.trim();
                     if (tried.indexOf(suggested) === -1 && suggested !== currentArgs) return suggested;
+                }
+                if (upgradeMode && lower.endsWith('.msi') && exitCode === 1638) {
+                    var msiReinstall = '/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart';
+                    if (tried.indexOf(msiReinstall) === -1) return msiReinstall;
                 }
                 if (!lower.endsWith('.exe')) return null;
                 if (detectedSignature && detectedSignature.args && tried.indexOf(detectedSignature.args) === -1) {
@@ -3010,7 +3026,8 @@ module.exports = function (parent) {
                                     'Выбери одно из трёх решений в поле "decision":',
                                     '- "retry_new_args": если причина именно в неверных тихих ключах (wrong_args), укажи лучшие альтернативные ключи в "alternative_args" (НИКОГДА не повторяй ключи из triedArgs).',
                                     '- "retry_same_args": если ключи правильные, но мешает локальное состояние на ПК (например, запущена 1С 1cv8.exe / ragent, занят файл, висит прошлый установщик, не хватает места в Temp, нужно остановить службу) — задай безопасную однострочную CMD/PowerShell команду подготовки в "remediation_cmd" и повтори с теми же ключами.',
-                                    '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо все разумные ключи уже исчерпаны).',
+                                    '- Если upgradeMode == true и установщик остановился из-за уже установленной старой версии (код 1638, "already installed", "уже установлена"), НЕ останавливайся! Либо выбери "retry_new_args" с параметрами переустановки (для .msi: "/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart"), либо выбери "retry_same_args" и в "remediation_cmd" тихо удали старую версию через реестр Uninstall (msiexec /x {GUID} /qn /norestart или QuietUninstallString) по expectedName/имени программы перед повтором.',
+                                    '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо уже установлена при upgradeMode == false).',
                                     'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_cmd": "безопасная команда подготовки перед повтором или null", "recommendation": "конкретный совет администратору"}'
                                 ].join(' ')
                             },
@@ -3026,6 +3043,7 @@ module.exports = function (parent) {
                                     webSearchResults: webResults,
                                     expectedName: job.expectedName || null,
                                     expectedFile: job.expectedFile || null,
+                                    upgradeMode: !!job.upgradeMode,
                                     attempt: node.attempts,
                                     result_json: wrapperResult
                                 })
