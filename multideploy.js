@@ -287,7 +287,7 @@ module.exports = function (parent) {
                 'param([int]$Days = 7)',
                 '$limit = (Get-Date).AddDays(-$Days)',
                 '$paths = @($env:TEMP, "$env:SystemRoot\\Temp") | Select-Object -Unique',
-                '$removed = 0; $freedBytes = 0L',
+                '$removed = 0; [int64]$freedBytes = 0',
                 'foreach ($p in $paths) {',
                 '    if (Test-Path $p) {',
                 '        Get-ChildItem -Path $p -Force -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $limit } | ForEach-Object {',
@@ -326,7 +326,19 @@ module.exports = function (parent) {
             if (!fs.existsSync(pluginStorageDir)) fs.mkdirSync(pluginStorageDir, { recursive: true });
             if (fs.existsSync(scriptsFile)) {
                 var parsed = JSON.parse(fs.readFileSync(scriptsFile, 'utf8'));
-                if (Array.isArray(parsed)) return parsed;
+                if (Array.isArray(parsed)) {
+                    var migrated = false;
+                    var builtinMap = {};
+                    DEFAULT_SCRIPTS.forEach(function (ds) { builtinMap[ds.id] = ds; });
+                    parsed.forEach(function (item) {
+                        if (item && item.builtin && !item.updatedAt && builtinMap[item.id] && item.code !== builtinMap[item.id].code) {
+                            item.code = builtinMap[item.id].code;
+                            migrated = true;
+                        }
+                    });
+                    if (migrated) saveScriptsLibrary(parsed);
+                    return parsed;
+                }
             }
         } catch (e) {
             console.log('[MultiDeploy] Failed to load scripts library:', e.message);
@@ -1350,7 +1362,7 @@ module.exports = function (parent) {
         if (isWindows) {
             var psScript = [
                 "$ErrorActionPreference = 'Stop';",
-                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13;",
+                "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288 } catch { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 };",
                 "[System.Net.ServicePointManager]::ServerCertificateValidationCallback = {$true};",
                 "$dest = '" + destPath.replace(/'/g, "''") + "';",
                 "$dir = Split-Path $dest;",
@@ -2356,7 +2368,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.1</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -4229,12 +4241,12 @@ module.exports = function (parent) {
                 return [
                     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';",
                     "$f='" + fullPath + "';$a='" + runArgs + "';$en='" + expectedName + "';$ev='" + expectedVersion + "';$ef='" + expectedFile + "';",
-                    "function g{$m=@{};foreach($p in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')){gp $p -EA 0|%{if($_.PSPath){$m[[string]$_.PSPath]=@{N=[string]$_.DisplayName;V=[string]$_.DisplayVersion}}}};return $m};",
-                    "function gs{$s=@{};gsv -EA 0|%{$s[[string]$_.Name]=[string]$_.DisplayName};return $s};",
-                    "$b=g;$bs=gs;$gid=[guid]::NewGuid().ToString('N');$lf=$null;$so=\"$env:TEMP\\mdo_$gid.log\";$se=\"$env:TEMP\\mde_$gid.log\";$ec=0;$pe=$null;",
+                    "function _mdu{$m=@{};foreach($p in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')){gp $p -EA 0|%{if($_.PSPath){$m[[string]$_.PSPath]=@{N=[string]$_.DisplayName;V=[string]$_.DisplayVersion}}}};return $m};",
+                    "function _mds{$s=@{};gsv -EA 0|%{$s[[string]$_.Name]=[string]$_.DisplayName};return $s};",
+                    "$b=_mdu;$bs=_mds;$gid=[guid]::NewGuid().ToString('N');$lf=$null;$so=\"$env:TEMP\\mdo_$gid.log\";$se=\"$env:TEMP\\mde_$gid.log\";$ec=0;$pe=$null;",
                     "try{if($f.ToLower().EndsWith('.msi')){$lf=\"$env:TEMP\\md_$gid.log\";$mf=if($a){$a}else{'/qn /norestart'};$p=saps 'msiexec.exe' -ArgumentList \"/i `\"$f`\" $mf /L*V `\"$lf`\"\" -PassThru -Wait -WindowStyle Hidden}else{if($a){$p=saps $f -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError $se -PassThru -Wait -WindowStyle Hidden}else{$p=saps $f -RedirectStandardOutput $so -RedirectStandardError $se -PassThru -Wait -WindowStyle Hidden}};if($p -and $null -ne $p.ExitCode){$ec=$p.ExitCode}}catch{$ec=-1;$pe=$_.Exception.Message};",
                     "$ok=$false;$an=$null;$av=$null;$fv=$false;",
-                    "for($t=0;$t -le 45;$t+=3){$af=g;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b.ContainsKey($k)) -or ($b[$k].V -ne $e.V) -or ($en -and $ev -and ($e.N -like \"*$en*\") -and ($e.V -eq $ev))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=gs;foreach($sk in $as.Keys){if(-not $bs.ContainsKey($sk)){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LiteralPath $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}};",
+                    "for($t=0;$t -le 45;$t+=3){$af=_mdu;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b.ContainsKey($k)) -or ($b[$k].V -ne $e.V) -or ($en -and $ev -and ($e.N -like \"*$en*\") -and ($e.V -eq $ev))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=_mds;foreach($sk in $as.Keys){if(-not $bs.ContainsKey($sk)){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LiteralPath $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}};",
                     "if($ef -and -not $fv -and (Test-Path -LiteralPath $ef)){$fv=$true};",
                     "$lt=$null;if(-not $ok){$pts=@();if($lf -and (Test-Path -LiteralPath $lf)){try{$ls=gc -LiteralPath $lf -Tail 15 -EA 0;if($ls){$pts+=$ls}}catch{}};foreach($rf in @($se,$so)){if(Test-Path -LiteralPath $rf){try{$rs=gc -LiteralPath $rf -Tail 10 -EA 0;if($rs){$pts+=$rs}}catch{}}};if($pts.Count -gt 0){$lt=($pts|select -Last 15) -join \"`n\"}elseif($pe){$lt=$pe}};",
                     "rm $so,$se -Force -EA 0;",
@@ -4258,20 +4270,20 @@ module.exports = function (parent) {
                 return [
                     "[Console]::OutputEncoding=$OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';",
                     "$f='" + fullPath + "';$epr='" + entryRel + "';$a='" + runArgs + "';$en='" + expectedName + "';$ev='" + expectedVersion + "';$ef='" + expectedFile + "';",
-                    "function g{$m=@{};$x='\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';@(\"HKLM:\\SOFTWARE$x\",\"HKLM:\\SOFTWARE\\WOW6432Node$x\",\"HKCU:\\SOFTWARE$x\")|%{gp $_ -EA 0}|%{if($_.PSPath){$m[$_.PSPath]=@{N=$_.DisplayName;V=$_.DisplayVersion}}};$m};",
-                    "function gs{$s=@{};gsv -EA 0|%{$s[$_.Name]=$_.DisplayName};$s};",
-                    "$b=g;$bs=gs;$gid=\"$PID$(Get-Random)\";$tp=$env:TEMP;$xd=\"$tp\\md_$gid\";$so=\"$tp\\o_$gid.log\";$se=\"$tp\\e_$gid.log\";$lf=$null;$ec=0;$pe=$null;$ok=$false;$an=$null;$av=$null;$fv=$false;$sc=0;",
-                    "try{Add-Type -A System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($f,$xd);$ep=Join-Path $xd $epr;if($ep.Contains('..') -or -not(Test-Path -LP $ep)){throw 'Bad entry'};$el=$ep.ToLower();$sc=($el -match '\\.(ps1|bat|cmd)$');",
-                    "$sp=@{Pas=$true;Wa=$true;Wi='Hidden';RedirectStandardOutput=$so;RedirectStandardError=$se};",
-                    "if($el.EndsWith('.msi')){$lf=\"$tp\\md_$gid.log\";$mf=if($a){$a}else{'/qn /norestart'};$p=saps msiexec \"/i `\"$ep`\" $mf /L*V `\"$lf`\"\" -Pas -Wa -Wi Hidden}",
+                    "function _mdu{$m=@{};$x='\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';$s='\\SOFTWARE';@(\"HKLM:$s$x\",\"HKLM:$s\\WOW6432Node$x\",\"HKCU:$s$x\")|%{gp $_ -EA 0}|%{if($_.PSPath){$m[$_.PSPath]=@{N=$_.DisplayName;V=$_.DisplayVersion}}};$m};",
+                    "function _mds{$s=@{};gsv -EA 0|%{$s[$_.Name]=$_.DisplayName};$s};",
+                    "$b=_mdu;$bs=_mds;$g=\"$PID$(random)\";$tp=$env:TEMP;$xd=\"$tp\\md_$g\";$so=\"$tp\\o_$g.log\";$se=\"$tp\\e_$g.log\";$lf=$pe=$an=$av=$null;$ec=$sc=0;$ok=$fv=$false;",
+                    "try{Add-Type -A System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($f,$xd);$ep=Join-Path $xd $epr;if($ep.Contains('..') -or -not(Test-Path -LiteralPath $ep)){throw 'Bad entry'};$el=$ep.ToLower();$sc=($el -match '\\.(ps1|bat|cmd)$');",
+                    "$sp=@{PassThru=$true;Wait=$true;WindowStyle='Hidden';RedirectStandardOutput=$so;RedirectStandardError=$se};",
+                    "if($el.EndsWith('.msi')){$lf=\"$tp\\md_$g.log\";$mf=if($a){$a}else{'/qn /norestart'};$p=saps msiexec \"/i `\"$ep`\" $mf /L*V `\"$lf`\"\" -PassThru -Wait -WindowStyle Hidden}",
                     "elseif($el.EndsWith('.ps1')){$sp.FilePath='powershell.exe';$sp.ArgumentList=\"-NoP -NonI -EP Bypass -File `\"$ep`\"\"+(if($a){\" $a\"}else{''});$p=saps @sp}",
                     "elseif($el -match '\\.(bat|cmd)$'){$sp.FilePath='cmd.exe';$sp.ArgumentList=if($a){\"/d /s /c `\"`\"$ep`\" $a`\"\"}else{\"/d /s /c `\"`\"$ep`\"`\"\"};$p=saps @sp}",
                     "else{$sp.FilePath=$ep;if($a){$sp.ArgumentList=$a};$p=saps @sp};",
                     "if($p -and $null -ne $p.ExitCode){$ec=$p.ExitCode};",
-                    "if($sc){if($ec -eq 0){$ok=$true};if($ef){$fv=Test-Path -LP $ef;if(-not $fv){$ok=$false}}}else{for($t=0;$t -le 45;$t+=3){$af=g;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b[$k]) -or ($b[$k].V -ne $e.V) -or ($en -and $ev -and ($e.N -like \"*$en*\") -and ($e.V -eq $ev))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=gs;foreach($sk in $as.Keys){if(-not $bs[$sk]){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LP $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "if($sc){if($ec -eq 0){$ok=$true};if($ef){$fv=Test-Path -LiteralPath $ef;if(-not $fv){$ok=$false}}}else{for($t=0;$t -le 45;$t+=3){$af=_mdu;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b[$k]) -or ($b[$k].V -ne $e.V) -or ($en -and $ev -and ($e.N -like \"*$en*\") -and ($e.V -eq $ev))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=_mds;foreach($sk in $as.Keys){if(-not $bs[$sk]){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LiteralPath $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}}}}catch{$ec=-1;$pe=$_.Exception.Message};",
                     "$lt=if(-not $ok -or $sc){$pts=@($lf,$se,$so|?{$_ -and (Test-Path $_)}|%{gc $_ -Tail 10 -EA 0});if($pts){($pts|select -Last 15) -join \"`n\"}else{$pe}};",
                     "rm $xd -Recurse -Force -EA 0;rm $so,$se -Force -EA 0;",
-                    "$st='failed';if($ok -and ($ec -in @(3010,1641))){$st='installed_reboot_required'}elseif($ok){$st='installed'}elseif((-not $ok) -and ($ec -in @(1618,32))){$st='retry_busy'};",
+                    "$st='failed';if($ok -and ($ec -in 3010,1641)){$st='installed_reboot_required'}elseif($ok){$st='installed'}elseif($ec -in 1618,32){$st='retry_busy'};",
                     "'RESULT_JSON:'+(@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$an;app_version=$av;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress)"
                 ].join('');
             },
@@ -4391,19 +4403,21 @@ module.exports = function (parent) {
                 if (nodeIpB64) envSet += "$env:MD_NODE_IP=$u.GetString([Convert]::FromBase64String('" + nodeIpB64 + "'));";
 
                 return [
-                    "$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$OutputEncoding=$u;$ErrorActionPreference='Stop';" + envSet,
+                    "[Console]::OutputEncoding=$OutputEncoding=$u=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';" + envSet,
+                    "$ok=$fv=$false;$ec=0;$lt='';",
+                    "try{",
                     "$f='" + fullPath + "';$a='" + runArgs + "';$eo='" + expectedOutput + "';$ef='" + expectedFile + "';$fs='" + failOnStderr + "';$to=" + timeoutSec + ";",
-                    "$id=\"$PID$(Get-Random)\";$so=\"$env:TEMP\\mdso_$id.log\";$se=\"$env:TEMP\\mdse_$id.log\";$ec=0;$pe=$null;$p=$null;",
-                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$in='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=''Stop'';try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_.Exception.Message);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($in))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
-                    "function r($x){if(Test-Path $x){[IO.File]::ReadAllText($x,$u)}else{''}};$ot=r $so;$et=r $se;rm $so,$se -Force -EA 0;",
-                    "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){Write-Output ('RESULT_JSON:'+$matches[1]);exit 0};",
-                    "$ok=($ec -eq 0);$fv=$false;",
-                    "if($ok -and $eo){if($eo -match '^/(.+)/([a-z]*)$'){if($ot -notmatch $matches[1]){$ok=$false}}elseif($ot.IndexOf($eo,5) -lt 0){$ok=$false}};",
-                    "if($ef){$fv=Test-Path -LP $ef;if(-not $fv){$ok=$false}};",
-                    "if($fs -eq '1' -and $et.Trim()){$ok=$false};",
-                    "$pt=@();if($ot.Trim()){$pt+=$ot.Trim()};if($et.Trim()){$pt+=('[STDERR] '+$et.Trim())}elseif($pe){$pt+=$pe};$lt=$pt -join \"`n\";if($lt.Length -gt 1500){$lt=$lt.Substring($lt.Length-1500)};",
-                    "$st=if($ok){'installed'}else{'failed'};",
-                    "Write-Output ('RESULT_JSON:'+([ordered]@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$null;app_version=$null;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress))"
+                    "$g=\"$PID$(random)\";$so=\"$env:TEMP\\mdso_$g.log\";$se=\"$env:TEMP\\mdse_$g.log\";$pe=$p=$null;",
+                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$ic='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=''Stop'';try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoP -NonI -ExecutionPolicy Bypass -Enc '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ic))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "function _mdr($x){try{if(Test-Path $x){[IO.File]::ReadAllText($x,$u).TrimStart([char]0xFEFF)}else{''}}catch{''}};$ot=_mdr $so;$et=_mdr $se;rm $so,$se -Force -EA 0;",
+                    "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){'RESULT_JSON:'+$matches[1];exit 0};",
+                    "$ok=($ec -eq 0);",
+                    "if($ok -and $eo){if($eo -match '^/(.+)/([a-z]*)$'){if($ot -notmatch $matches[1]){$ok=$false}}elseif($ot.IndexOf($eo,[StringComparison]5) -lt 0){$ok=$false}};",
+                    "if($ef){$fv=[bool](Test-Path -LiteralPath $ef);if(-not $fv){$ok=$false}};",
+                    "$o=$ot.Trim();$e=$et.Trim();if($fs -eq '1' -and $e){$ok=$false};",
+                    "$pt=@();if($o){$pt+=$o};if($e){$pt+=\"[STDERR] $e\"}elseif($pe){$pt+=$pe};$lt=$pt -join \"`n\";if($lt.Length -gt 1500){$lt=$lt.Substring($lt.Length-1500)}",
+                    "}catch{$ec=-1;$ok=$false;$lt=$_.Exception.Message};",
+                    "$st=if($ok){'installed'}else{'failed'};'RESULT_JSON:'+(@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$null;app_version=$null;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress)"
                 ].join('');
             },
 
@@ -4557,8 +4571,17 @@ module.exports = function (parent) {
                         }
                         if (message.action !== 'msg' || message.type !== 'runcommands') return;
                         var rawOut = String(message.result || '');
+                        var cleanClixml = function (txt) {
+                            return String(txt || '')
+                                .replace(/#<\s*CLIXML/gi, '')
+                                .replace(/<\/?(?:Objs|Obj|TN|T|ToString|Props|S|I32|B|Nil|LST|MS)[^>]*>/gi, '')
+                                .replace(/_x000[dDaA]_/g, '\n')
+                                .replace(/\n{3,}/g, '\n\n')
+                                .trim();
+                        };
                         var parsed = self.parseWrapperResultJson(rawOut);
                         if (!parsed) {
+                            var cleanedFail = cleanClixml(rawOut).replace(/powershell\.exe[^\r\n]*-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '').trim();
                             finish(null, {
                                 status: 'failed',
                                 installed: false,
@@ -4566,11 +4589,11 @@ module.exports = function (parent) {
                                 app_name: null,
                                 app_version: null,
                                 file_verified: false,
-                                log_tail: rawOut.slice(-600) || 'Враппер не вернул RESULT_JSON'
+                                log_tail: cleanedFail.slice(-600) || 'Враппер не вернул RESULT_JSON'
                             });
                         } else {
                             if (!parsed.installed) {
-                                var cleanedRaw = rawOut
+                                var cleanedRaw = cleanClixml(rawOut)
                                     .replace(/powershell\.exe[^\r\n]*-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '')
                                     .replace(/RESULT_JSON:.*$/gm, '')
                                     .trim();

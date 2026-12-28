@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.0.1] - 2026-12-28
+### Fixed
+- **Исправлен критический сбой запуска скриптов в Windows PowerShell 5.1 (`Invoke-History` / `exit_code: -1`):**
+  - В `buildWindowsScriptWrapperScript` удалена вспомогательная функция `function r($x)`, имя которой конфликтовало со встроенным `AllScope`-алиасом PowerShell `r` (`Invoke-History`, имеющим приоритет над функциями) и вызывало ошибку `InvokeHistoryNoHistoryForCommandline` при чтении временного лога `mdso_*.log`. Чтение `stdout`/`stderr` переведено на бесконфликтный `Get-Content -LiteralPath ... -Raw -Encoding UTF8 -EA 0` (с автоматическим снятием UTF-8 BOM и безопасным чтением без блокировки дескриптора).
+  - Во всех остальных врапперах (`buildWindowsInstallWrapperScript`, `buildWindowsZipWrapperScript`) короткие имена функций переименованы с префиксом `_md*` (`_mdu`, `_mds`).
+- **Исправлены несовместимости с Windows PowerShell 5.1 (.NET Framework):**
+  - Заменён параметр `Test-Path -LP` (доступный только в PowerShell 6+) на `Test-Path -LiteralPath` во всех Windows-врапперах.
+  - Исправлен вызов `$ot.IndexOf($eo, 5)` (где число `5` интерпретировалось как `startIndex`, а не `StringComparison`) на `$ot.IndexOf($eo, [StringComparison]::OrdinalIgnoreCase)`.
+  - Во встроенном шаблоне «Очистка временных папок Temp» (`builtin_clean_temp`) литерал `0L` (PowerShell 6.2+) заменён на `[int64]$freedBytes = 0` с автомиграцией неизменённого шаблона в `scripts.json`.
+  - В `dispatchNodeDeploy` добавлен безопасный fallback для `[Net.SecurityProtocolType]::Tls12` на системах без `.NET 4.8` (`Tls13`).
+  - Добавлены внешний `try/catch` в `buildWindowsScriptWrapperScript` (гарантированный возврат `RESULT_JSON` при любых исключениях) и очистка CLIXML-тегов (`<Objs>`, `_x000D__x000A_`) при разборе сырых ошибок агента.
+
 ## [3.0.0] - 2026-12-28
 ### Added
 - **Защита HTTP API и валидация путей:**

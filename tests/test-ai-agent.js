@@ -114,6 +114,28 @@ function validatePowerShellScript(psCode, opts) {
         errors.push('Missing RESULT_JSON: marker');
     }
 
+    // Windows PowerShell 5.1 compatibility checks:
+    // 1. Helper function names must start with _md to avoid AllScope built-in alias collisions (e.g. 'r' -> Invoke-History, 'h' -> Get-History)
+    const fnMatches = psCode.matchAll(/\bfunction\s+([A-Za-z0-9_-]+)/g);
+    for (const m of fnMatches) {
+        const fnName = m[1];
+        if (!fnName.startsWith('_md')) {
+            errors.push(`PowerShell function '${fnName}' must start with '_md' to avoid built-in alias collisions (e.g. r -> Invoke-History)`);
+        }
+    }
+    // 2. -LP is a PowerShell 6+ parameter alias (fails on Windows PowerShell 5.1 with NamedParameterNotFound)
+    if (/\s-LP\b/.test(psCode)) {
+        errors.push("PowerShell 6+ parameter alias '-LP' is incompatible with Windows PowerShell 5.1 (use -LiteralPath)");
+    }
+    // 3. Numeric 'L' suffix (e.g. 0L) is PowerShell 6.2+ only (fails on Windows PowerShell 5.1 with ParserError)
+    if (/(?:^|[=\s(;+\-*/])\d+L\b/.test(psCode)) {
+        errors.push("PowerShell 6.2+ numeric 'L' literal is incompatible with Windows PowerShell 5.1 (use [int64])");
+    }
+    // 4. Ambiguous .IndexOf($x, <int>) binds to startIndex instead of StringComparison
+    if (/\.IndexOf\([^,]+,\s*\d+\s*\)/.test(psCode)) {
+        errors.push("Ambiguous .IndexOf(..., <int>) binds to startIndex instead of [StringComparison]");
+    }
+
     const encoded = Buffer.from(psCode, 'utf16le').toString('base64');
     const fullCmd = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + encoded;
     if (fullCmd.length >= maxCmdLen) {
@@ -1946,7 +1968,64 @@ async function runTests() {
         assert.strictEqual(activeAfter[offJobId], undefined, 'Completed job must be removed from active_jobs.json');
         console.log('✅ Offline Queue, active_jobs.json persistence & hook_agentCoreIsStable verified');
 
-        console.log('\n🎉 ALL 33 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // 34. Windows PowerShell 5.1 regression tests (Invoke-History 'r' alias, -LP, 0L, IndexOf, CLIXML, scripts.json migration)
+        console.log('\n[Test 34] Testing Windows PowerShell 5.1 compatibility & regression guards...');
+        assert.strictEqual(validatePowerShellScript('function r($x){$x}; RESULT_JSON:{}').valid, false, 'Must reject function r (Invoke-History alias collision)');
+        assert.strictEqual(validatePowerShellScript('Test-Path -LP $f; RESULT_JSON:{}').valid, false, 'Must reject PS6+ -LP parameter alias');
+        assert.strictEqual(validatePowerShellScript('$n = 0L; RESULT_JSON:{}').valid, false, 'Must reject PS6.2+ 0L numeric suffix');
+        assert.strictEqual(validatePowerShellScript('$s.IndexOf($eo, 5); RESULT_JSON:{}').valid, false, 'Must reject ambiguous .IndexOf($eo, 5)');
+
+        // Verify all 4 built-in PowerShell templates pass PS 5.1 compatibility validator
+        let listRes34 = null;
+        plugin.serveraction({ pluginaction: 'listScripts', requestId: 'req_34_list' }, {
+            user: { _id: 'user//admin', siteadmin: -1 },
+            ws: { send: (s) => { listRes34 = JSON.parse(s); } }
+        });
+        assert(listRes34 && listRes34.ok && Array.isArray(listRes34.scripts));
+        listRes34.scripts.filter(s => s.lang === 'ps1').forEach(s => {
+            const v = validatePowerShellScript(s.code, { requireResultJson: false, maxCmdLen: 20000 });
+            assert.strictEqual(v.valid, true, `Built-in template ${s.id} failed PS 5.1 check: ${v.errors.join('; ')}`);
+        });
+
+        // Verify scripts.json auto-migration repairs unmodified builtin_clean_temp containing old '0L'
+        const scriptsJsonPath34 = path.join(testDataDir, 'multideploy', 'scripts.json');
+        const oldScripts = JSON.parse(fs.readFileSync(scriptsJsonPath34, 'utf8'));
+        const cleanTpl = oldScripts.find(s => s.id === 'builtin_clean_temp');
+        cleanTpl.code = cleanTpl.code.replace('[int64]$freedBytes = 0', '$freedBytes = 0L');
+        cleanTpl.updatedAt = 0;
+        fs.writeFileSync(scriptsJsonPath34, JSON.stringify(oldScripts, null, 2), 'utf8');
+        multideployFactory({ meshServer: mockMeshServer2 });
+        const migratedScripts = JSON.parse(fs.readFileSync(scriptsJsonPath34, 'utf8'));
+        assert(!migratedScripts.find(s => s.id === 'builtin_clean_temp').code.includes('0L'), 'Unmodified builtin_clean_temp must auto-migrate away from 0L');
+
+        // Verify CLIXML stripping in runAiInstallWrapper fallback
+        const origMs34 = global.meshserver;
+        const listeners34 = [];
+        global.meshserver = {
+            socket: {
+                addEventListener: (ev, fn) => { if (ev === 'message') listeners34.push(fn); },
+                removeEventListener: (ev, fn) => { const idx = listeners34.indexOf(fn); if (idx !== -1) listeners34.splice(idx, 1); }
+            },
+            send: (msg) => {
+                setImmediate(() => {
+                    listeners34.slice().forEach(fn => fn({ data: JSON.stringify({ action: 'runcommands', responseid: msg.responseid, result: 'OK' }) }));
+                    const clixmlErr = '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Ошибка запуска_x000D__x000A_</S></Objs>';
+                    listeners34.slice().forEach(fn => fn({ data: JSON.stringify({ action: 'msg', type: 'runcommands', responseid: msg.responseid, result: clixmlErr }) }));
+                });
+            }
+        };
+        const clixmlRes = await ui.runAiInstallWrapper({
+            mode: 'script',
+            fileName: 't.ps1',
+            destPath: 'C:\\Temp',
+            nodes: { 'n_cli': { name: 'Kropotkin', os: 'Windows 10' } }
+        }, 'n_cli', '');
+        global.meshserver = origMs34;
+        assert.strictEqual(clixmlRes.status, 'failed');
+        assert(clixmlRes.log_tail.includes('Ошибка запуска') && !clixmlRes.log_tail.includes('<Objs') && !clixmlRes.log_tail.includes('_x000D_'), 'CLIXML tags must be stripped cleanly');
+        console.log('✅ Windows PowerShell 5.1 compatibility, alias guard, template migration & CLIXML stripping verified');
+
+        console.log('\n🎉 ALL 34 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {
