@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.3] - 2026-12-28
+### Fixed
+- **Полное устранение CLIXML при выполнении `.ps1` в Windows PowerShell 5.1:**
+  - В `buildWindowsScriptWrapperScript` внутренний запуск `.ps1` переведён с `-EncodedCommand` на `-Command "..."` (в PowerShell 5.1 именно `-EncodedCommand` принудительно включает XML-сериализацию `#< CLIXML` для потоков `Write-Host`/Information в `stderr`, даже при указании `-OutputFormat Text`). Теперь `Write-Host` и вывод скрипта всегда идут чистым текстом в `stdout`, а `stderr` остаётся пустым при отсутствии реальных ошибок.
+
 ## [3.0.2] - 2026-12-28
 ### Fixed
 - **Устранён CLIXML-вывод в `stderr` и утечка `/qn /norestart` в режим скриптов:**

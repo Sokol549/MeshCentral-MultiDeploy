@@ -1089,7 +1089,7 @@ async function runTests() {
         assert(ps1Val.cmdLength < 6000, 'Script wrapper command length must be < 6000, got ' + ps1Val.cmdLength);
         assert(ps1Wrapper.includes('powershell.exe'), 'ps1 wrapper must invoke powershell.exe');
         assert(ps1Wrapper.includes('-EP Bypass') || ps1Wrapper.includes('-ExecutionPolicy Bypass'), 'ps1 wrapper must use ExecutionPolicy Bypass');
-        assert(ps1Wrapper.includes('-OutputFormat Text') && ps1Wrapper.includes('$ProgressPreference=0'), 'ps1 wrapper must use -OutputFormat Text and silence progress');
+        assert(ps1Wrapper.includes('-Command ') && ps1Wrapper.includes('$ProgressPreference=0') && !ps1Wrapper.includes('-Enc '), 'ps1 wrapper must use -Command (not -Enc) to avoid PowerShell 5.1 CLIXML on Write-Host');
         assert(ps1Wrapper.includes('cmd.exe'), 'wrapper must support cmd.exe for .bat/.cmd');
         assert(!ps1Wrapper.includes('saps $f -ArgumentList $a'), 'ps1/cmd must not fall through to generic Start-Process');
 
