@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.9.0] - 2026-12-28
+### Added
+- **Многофайловые `.zip`-дистрибутивы (0 внешних библиотек):**
+  - Реализован чистый JS-парсер Central Directory `.zip`-архива (`parseZipEntries`, `readZipEntriesFromFile`) через `DataView` с поддержкой UTF-8 имён. При выборе `.zip` в UI автоматически отображается выпадающий список найденных `.exe`, `.msi`, `.ps1`, `.bat`, `.cmd` для поля `entryPoint`.
+  - Добавлена строгая валидация `validateZipEntryPoint` с защитой от Path Traversal (`..`, абсолютных путей и управляющих символов).
+  - Реализован PowerShell-враппер `buildWindowsZipWrapperScript` (`cmdLength = 7230 < 7500` символов) для распаковки в изолированный каталог `%TEMP%\md_<id>`, запуска `entryPoint`, верификации и полной очистки временного каталога.
+- **Pre-flight проверка до закачки файла (`runAiPreflightCheck`):**
+  - Добавлена опция Pre-flight проверки (`#md-ai-preflight`) с проверкой: уже установленного ПО (`expectedName` + `expectedVersion` при `upgradeMode == false` → пропуск передачи 0 байт, статус `completed` и тег), свободного места на диске (`>= 2×` или `3×` для `.zip` + 100 МБ) и блокирующих процессов (`blockingProcesses` в режимах `'skip'` и `'kill'`).
+- **Тестовая волна (Canary Rollout):**
+  - Добавлена опция «🐤 Тестовая волна (Canary)» (`canaryCount` 1–3 ПК): сначала выполняется первая волна; при 100% сбое задача переходит в `paused_canary` с кнопкой ручного продолжения (`resumeCanaryJob`); при наличии успеха автоматически докатываются остальные узлы с применением `verifiedWorkingArgs`.
+
 ## [2.8.0] - 2026-12-28
 ### Added
 - **Встроенный редактор скриптов (`buildInlineScriptFileData`):**

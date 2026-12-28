@@ -1907,7 +1907,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.8.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.9.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2047,6 +2047,13 @@ module.exports = function (parent) {
                                 <div style="font-weight: 500;">Нажмите или перетащите файл сюда</div>
                                 <div style="font-size: 12px; color: #64748b; margin-top: 4px;">.msi, .exe, .ps1, .bat, .cmd, .sh, .zip и любые дистрибутивы</div>
                             </div>
+                        </div>
+                        <div id="md-ai-zip-wrap" style="display: none; margin-top: 10px; background: #0f172a; border: 1px solid #38bdf8; border-radius: 8px; padding: 10px 12px;">
+                            <label style="font-size: 12px; font-weight: 600; color: #38bdf8; display: block; margin-bottom: 6px;">📦 Файл запуска внутри .zip архива (entryPoint):</label>
+                            <select id="md-ai-zip-entrypoint" class="md-select" style="width: 100%;" onchange="window.MultiDeployPlugin.onZipEntryPointChange(this.value)">
+                                <option value="">-- Выберите исполняемый файл --</option>
+                            </select>
+                            <div id="md-ai-zip-status" style="font-size: 11px; color: #94a3b8; margin-top: 4px;"></div>
                         </div>
                         <div id="md-inline-script-wrap" style="display: none; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px;">
                             <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
@@ -2198,6 +2205,35 @@ module.exports = function (parent) {
                                     <span><strong>Режим обновления поверх старой версии</strong> (при конфликте версий / коде 1638 — удалять старую версию или принудительно переустанавливать)</span>
                                 </label>
                             </div>
+
+                            <div id="md-ai-preflight-wrap" style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
+                                <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 8px;">
+                                    <input type="checkbox" id="md-ai-preflight" style="width: 16px; height: 16px;">
+                                    <span><strong>⚡ Pre-flight проверка перед закачкой</strong> (уже установлено / свободное место / блокирующие процессы)</span>
+                                </label>
+                                <div style="display: grid; grid-template-columns: 1fr 220px; gap: 8px; padding-left: 24px;">
+                                    <input type="text" id="md-ai-blocking-processes" class="md-input" style="font-size: 12px;" placeholder="Блокирующие процессы, напр.: 1cv8.exe, 1cv8c.exe" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                                    <select id="md-ai-blocking-mode" class="md-select" style="font-size: 12px;">
+                                        <option value="skip" selected>Не мешать работе — пропустить ПК</option>
+                                        <option value="kill">Закрыть перед установкой</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div id="md-ai-canary-wrap" style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155; display: flex; align-items: center; justify-content: space-between;">
+                                <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
+                                    <input type="checkbox" id="md-ai-canary-enabled" style="width: 16px; height: 16px;">
+                                    <span><strong>🐤 Тестовая волна (Canary)</strong> — сначала проверить на первых N ПК, при 100% сбое поставить на паузу</span>
+                                </label>
+                                <div style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8;">
+                                    <span>Первых ПК:</span>
+                                    <select id="md-ai-canary-count" class="md-select" style="padding: 3px 8px; font-size: 12px;">
+                                        <option value="1">1</option>
+                                        <option value="2" selected>2</option>
+                                        <option value="3">3</option>
+                                    </select>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 `;
@@ -2329,6 +2365,8 @@ module.exports = function (parent) {
                 showHide('md-ai-fail-stderr-wrap', isScript);
                 var srcWrap = document.getElementById('md-script-source-wrap');
                 if (srcWrap) srcWrap.style.display = isScript ? 'flex' : 'none';
+                var zipWrap = document.getElementById('md-ai-zip-wrap');
+                if (zipWrap && isScript) zipWrap.style.display = 'none';
                 if (isScript) {
                     this.setScriptSource(this.scriptSource || 'file');
                 } else {
@@ -2717,6 +2755,153 @@ module.exports = function (parent) {
                 });
             },
 
+            validateZipEntryPoint: function (entryPoint) {
+                if (typeof entryPoint !== 'string') {
+                    return { ok: false, error: 'Не указан файл запуска внутри .zip (entryPoint)' };
+                }
+                var raw = entryPoint.trim();
+                if (!raw) {
+                    return { ok: false, error: 'Не указан файл запуска внутри .zip (entryPoint)' };
+                }
+                if (/[\0\r\n]/.test(raw)) {
+                    return { ok: false, error: 'Недопустимые управляющие символы в entryPoint' };
+                }
+                if (/^[\\/]/.test(raw) || /^[a-zA-Z]:/.test(raw)) {
+                    return { ok: false, error: 'Абсолютные пути в entryPoint запрещены (Path Traversal)' };
+                }
+                var normalized = raw.replace(/\\/g, '/').replace(/\/+/g, '/');
+                var segments = normalized.split('/');
+                for (var i = 0; i < segments.length; i++) {
+                    var seg = segments[i];
+                    if (!seg || seg === '.' || seg === '..') {
+                        return { ok: false, error: 'Небезопасный путь entryPoint (обнаружен Path Traversal "..")' };
+                    }
+                }
+                if (/[;&|`$<>'"]/.test(normalized)) {
+                    return { ok: false, error: 'Недопустимые спецсимволы в entryPoint' };
+                }
+                if (!/\.(exe|msi|ps1|bat|cmd)$/i.test(normalized)) {
+                    return { ok: false, error: 'entryPoint должен быть исполняемым файлом (.exe, .msi, .ps1, .bat, .cmd)' };
+                }
+                return { ok: true, path: normalized, winPath: normalized.replace(/\//g, '\\') };
+            },
+
+            decodeUtf8Bytes: function (uint8) {
+                if (typeof TextDecoder !== 'undefined') {
+                    return new TextDecoder('utf-8', { fatal: false }).decode(uint8);
+                }
+                var s = '';
+                for (var i = 0; i < uint8.length; i++) s += String.fromCharCode(uint8[i]);
+                try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
+            },
+
+            parseZipCentralDirectory: function (cdBytes, expectedCount) {
+                var view = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+                var entries = [];
+                var executables = [];
+                var off = 0;
+                var count = 0;
+                while (off + 46 <= cdBytes.length && (!expectedCount || count < expectedCount)) {
+                    if (view.getUint32(off, true) !== 0x02014b50) break;
+                    var compressedSize = view.getUint32(off + 20, true);
+                    var size = view.getUint32(off + 24, true);
+                    var nameLen = view.getUint16(off + 28, true);
+                    var extraLen = view.getUint16(off + 30, true);
+                    var commentLen = view.getUint16(off + 32, true);
+                    if (off + 46 + nameLen > cdBytes.length) break;
+                    var rawName = this.decodeUtf8Bytes(cdBytes.subarray(off + 46, off + 46 + nameLen));
+                    off += 46 + nameLen + extraLen + commentLen;
+                    count++;
+                    if (!rawName || rawName.endsWith('/') || rawName.endsWith('\\')) continue;
+                    var cleanName = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+                    if (cleanName.indexOf('..') !== -1 || /^[a-zA-Z]:/.test(cleanName) || /[\0\r\n]/.test(cleanName)) continue;
+                    var isExec = /\.(exe|msi|ps1|bat|cmd)$/i.test(cleanName);
+                    entries.push({ name: cleanName, size: size, compressedSize: compressedSize, isExecutable: isExec });
+                    if (isExec) executables.push(cleanName);
+                }
+                return { ok: true, entries: entries, executables: executables };
+            },
+
+            parseZipEntries: function (input) {
+                var bytes;
+                if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+                else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+                else return { ok: false, entries: [], executables: [], error: 'Некорректный буфер ZIP' };
+
+                if (bytes.length < 22) {
+                    return { ok: false, entries: [], executables: [], error: 'Файл слишком мал для ZIP-архива' };
+                }
+                var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                var minOff = Math.max(0, bytes.length - 65557);
+                var eocdOff = -1;
+                for (var i = bytes.length - 22; i >= minOff; i--) {
+                    if (view.getUint32(i, true) === 0x06054b50) {
+                        var cLen = view.getUint16(i + 20, true);
+                        if (i + 22 + cLen === bytes.length) {
+                            eocdOff = i;
+                            break;
+                        }
+                        if (eocdOff === -1) eocdOff = i;
+                    }
+                }
+                if (eocdOff === -1) {
+                    return { ok: false, entries: [], executables: [], error: 'Не найден заголовок End of Central Directory (.zip)' };
+                }
+                var totalEntries = view.getUint16(eocdOff + 10, true);
+                var cdSize = view.getUint32(eocdOff + 12, true);
+                var cdOffset = view.getUint32(eocdOff + 16, true);
+                if (cdOffset + cdSize > bytes.length) {
+                    return { ok: false, entries: [], executables: [], error: 'Повреждённый Central Directory в .zip' };
+                }
+                return this.parseZipCentralDirectory(bytes.subarray(cdOffset, cdOffset + cdSize), totalEntries);
+            },
+
+            readZipEntriesFromFile: function (file) {
+                var self = this;
+                if (!file || typeof file.arrayBuffer !== 'function') {
+                    return Promise.resolve({ ok: false, entries: [], executables: [], error: 'File API недоступен' });
+                }
+                if (file.size <= 5 * 1024 * 1024 || typeof file.slice !== 'function') {
+                    return file.arrayBuffer().then(function (buf) {
+                        return self.parseZipEntries(buf);
+                    });
+                }
+                var tailStart = Math.max(0, file.size - 65557);
+                return file.slice(tailStart, file.size).arrayBuffer().then(function (tailBuf) {
+                    var bytes = new Uint8Array(tailBuf);
+                    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                    var eocdOff = -1;
+                    for (var i = bytes.length - 22; i >= 0; i--) {
+                        if (view.getUint32(i, true) === 0x06054b50) { eocdOff = i; break; }
+                    }
+                    if (eocdOff === -1) return { ok: false, entries: [], executables: [], error: 'EOCD не найден' };
+                    var totalEntries = view.getUint16(eocdOff + 10, true);
+                    var cdSize = view.getUint32(eocdOff + 12, true);
+                    var cdOffset = view.getUint32(eocdOff + 16, true);
+                    return file.slice(cdOffset, cdOffset + cdSize).arrayBuffer().then(function (cdBuf) {
+                        return self.parseZipCentralDirectory(new Uint8Array(cdBuf), totalEntries);
+                    });
+                });
+            },
+
+            onZipEntryPointChange: function (ep) {
+                var lower = String(ep || '').toLowerCase();
+                var presetEl = document.getElementById('md-ai-preset');
+                var argsEl = document.getElementById('md-ai-run-args');
+                if (presetEl && (!argsEl || argsEl.dataset.userEdited !== '1')) {
+                    if (lower.endsWith('.msi')) {
+                        presetEl.value = 'msi';
+                        this.onAiPresetChange('msi');
+                    } else if (lower.endsWith('.ps1')) {
+                        presetEl.value = 'ps1';
+                        this.onAiPresetChange('ps1');
+                    } else if (lower.endsWith('.bat') || lower.endsWith('.cmd')) {
+                        presetEl.value = 'cmd';
+                        this.onAiPresetChange('cmd');
+                    }
+                }
+            },
+
             handleAiFileSelect: function (files) {
                 var self = this;
                 if (!files || !files[0]) return;
@@ -2743,8 +2928,32 @@ module.exports = function (parent) {
                 var argsEl = document.getElementById('md-ai-run-args');
                 var presetEl = document.getElementById('md-ai-preset');
                 var lower = file.name.toLowerCase();
+                var isZipFile = lower.endsWith('.zip');
                 var isScriptFile = lower.endsWith('.ps1') || lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.sh');
                 self.setAiMode(isScriptFile ? 'script' : 'install');
+
+                var zipWrap = document.getElementById('md-ai-zip-wrap');
+                var zipSelect = document.getElementById('md-ai-zip-entrypoint');
+                var zipStatus = document.getElementById('md-ai-zip-status');
+                if (zipWrap) zipWrap.style.display = isZipFile ? '' : 'none';
+                if (isZipFile && zipSelect) {
+                    zipSelect.innerHTML = '<option value="">⏳ Сканирование .zip...</option>';
+                    if (zipStatus) zipStatus.innerText = 'Чтение Central Directory архива...';
+                    self.readZipEntriesFromFile(file).then(function (parsed) {
+                        if (!parsed || !parsed.ok || !parsed.executables.length) {
+                            zipSelect.innerHTML = '<option value="">-- Исполняемые файлы (.exe/.msi/.ps1/.bat/.cmd) не найдены --</option>';
+                            if (zipStatus) zipStatus.innerText = (parsed && parsed.error) ? ('⚠️ ' + parsed.error) : '⚠️ В архиве нет поддерживаемых исполняемых файлов.';
+                            return;
+                        }
+                        zipSelect.innerHTML = parsed.executables.map(function (ep) {
+                            return '<option value="' + self.escapeHtml(ep) + '">' + self.escapeHtml(ep) + '</option>';
+                        }).join('');
+                        zipSelect.value = parsed.executables[0];
+                        self.onZipEntryPointChange(parsed.executables[0]);
+                        if (zipStatus) zipStatus.innerText = '✅ Найдено исполняемых файлов: ' + parsed.executables.length + ' (всего файлов: ' + parsed.entries.length + ')';
+                    });
+                }
+
                 if (presetEl && (!argsEl || argsEl.dataset.userEdited !== '1')) {
                     if (lower.endsWith('.msi')) {
                         presetEl.value = 'msi';
@@ -2982,6 +3191,23 @@ module.exports = function (parent) {
                 var scriptTimeout = (document.getElementById('md-ai-script-timeout') ? parseInt(document.getElementById('md-ai-script-timeout').value, 10) : 120) || 120;
                 var expectedOutput = (document.getElementById('md-ai-expected-output') ? document.getElementById('md-ai-expected-output').value : '').trim();
                 var failOnStderr = !!(document.getElementById('md-ai-fail-on-stderr') && document.getElementById('md-ai-fail-on-stderr').checked);
+                var preflightEnabled = !!(document.getElementById('md-ai-preflight') && document.getElementById('md-ai-preflight').checked);
+                var blockingRaw = (document.getElementById('md-ai-blocking-processes') ? document.getElementById('md-ai-blocking-processes').value : '');
+                var blockingProcesses = self.parseBlockingProcessesList(blockingRaw);
+                var blockingProcessMode = (document.getElementById('md-ai-blocking-mode') ? document.getElementById('md-ai-blocking-mode').value : 'skip') === 'kill' ? 'kill' : 'skip';
+                var canaryEnabled = !!(document.getElementById('md-ai-canary-enabled') && document.getElementById('md-ai-canary-enabled').checked);
+                var canaryCount = canaryEnabled ? Math.max(1, Math.min(parseInt((document.getElementById('md-ai-canary-count') ? document.getElementById('md-ai-canary-count').value : '2'), 10) || 2, 3)) : 0;
+                var selectedFileObj = (self.uploadedFiles || [self.uploadedFile.file])[0];
+                var zipEntryPoint = '';
+                if ((selectedFileObj.name || '').toLowerCase().endsWith('.zip')) {
+                    var epRaw = document.getElementById('md-ai-zip-entrypoint') ? document.getElementById('md-ai-zip-entrypoint').value : '';
+                    var epCheck = self.validateZipEntryPoint(epRaw);
+                    if (!epCheck.ok) {
+                        alert(epCheck.error);
+                        return;
+                    }
+                    zipEntryPoint = epCheck.path;
+                }
 
                 var job = {
                     jobId: 'ai_' + Date.now(),
@@ -2990,9 +3216,10 @@ module.exports = function (parent) {
                     startTime: Date.now(),
                     files: self.uploadedFiles || [self.uploadedFile.file],
                     fileIndex: 0,
-                    file: (self.uploadedFiles || [self.uploadedFile.file])[0],
-                    fileName: (self.uploadedFiles || [self.uploadedFile.file])[0].name,
-                    fileSize: (self.uploadedFiles || [self.uploadedFile.file])[0].size,
+                    file: selectedFileObj,
+                    fileName: selectedFileObj.name,
+                    fileSize: selectedFileObj.size,
+                    zipEntryPoint: zipEntryPoint,
                     destPath: destPath,
                     runAfter: true,
                     runArgs: runArgs,
@@ -3003,6 +3230,12 @@ module.exports = function (parent) {
                     expectedFile: expectedFile,
                     expectedOutput: expectedOutput,
                     failOnStderr: failOnStderr,
+                    preflightEnabled: preflightEnabled,
+                    blockingProcesses: blockingProcesses,
+                    blockingProcessMode: blockingProcessMode,
+                    canaryCount: canaryCount,
+                    canaryPhase: (canaryCount > 0 && targetIds.length > canaryCount) ? 'running' : 'none',
+                    canaryNodeIds: (canaryCount > 0 && targetIds.length > canaryCount) ? targetIds.slice(0, canaryCount) : [],
                     detectedSignature: self.detectedFileSignature || null,
                     webSearchResults: null,
                     tag: tag,
@@ -3056,6 +3289,11 @@ module.exports = function (parent) {
 
             startAiDeploymentExecution: function (job) {
                 var self = this;
+                var allIds = Object.keys(job.nodes || {});
+                if (job.canaryCount > 0 && allIds.length > job.canaryCount && !job.canaryPhase) {
+                    job.canaryPhase = 'running';
+                    job.canaryNodeIds = allIds.slice(0, job.canaryCount);
+                }
 
                 function schedule() {
                     if (job.cancelled) {
@@ -3072,10 +3310,19 @@ module.exports = function (parent) {
                         return;
                     }
 
+                    if (job.status === 'paused_canary') {
+                        self.updateMonitorUI(job);
+                        return;
+                    }
+
                     while (job.activeTransfers < job.maxConcurrent) {
+                        var candidateIds = (job.canaryPhase === 'running' && Array.isArray(job.canaryNodeIds))
+                            ? job.canaryNodeIds
+                            : Object.keys(job.nodes);
                         var nextNodeId = null;
-                        for (var id in job.nodes) {
-                            if (job.nodes[id].status === 'queued') {
+                        for (var ci = 0; ci < candidateIds.length; ci++) {
+                            var id = candidateIds[ci];
+                            if (job.nodes[id] && job.nodes[id].status === 'queued') {
                                 nextNodeId = id;
                                 break;
                             }
@@ -3091,6 +3338,32 @@ module.exports = function (parent) {
                                 schedule();
                             });
                         })(nextNodeId);
+                    }
+
+                    if (job.canaryPhase === 'running' && job.activeTransfers === 0) {
+                        var canaryPending = false;
+                        var canarySucceeded = 0;
+                        for (var k = 0; k < job.canaryNodeIds.length; k++) {
+                            var cn = job.nodes[job.canaryNodeIds[k]];
+                            if (!cn) continue;
+                            if (cn.status === 'queued' || cn.status === 'uploading' || cn.status === 'running' || cn.status === 'probing' || cn.status === 'verifying' || cn.status === 'remediating') {
+                                canaryPending = true;
+                                break;
+                            }
+                            if (cn.status === 'completed') canarySucceeded++;
+                        }
+                        if (!canaryPending) {
+                            if (canarySucceeded > 0) {
+                                job.canaryPhase = 'passed';
+                                schedule();
+                                return;
+                            } else {
+                                job.canaryPhase = 'paused';
+                                job.status = 'paused_canary';
+                                self.updateMonitorUI(job);
+                                return;
+                            }
+                        }
                     }
 
                     var hasPending = false;
@@ -3113,6 +3386,14 @@ module.exports = function (parent) {
                 }
 
                 schedule();
+            },
+
+            resumeCanaryJob: function () {
+                var self = this;
+                if (!self.nativeJob || self.nativeJob.status !== 'paused_canary') return;
+                self.nativeJob.canaryPhase = 'passed';
+                self.nativeJob.status = 'in_progress';
+                self.startAiDeploymentExecution(self.nativeJob);
             },
 
             processAiNode: function (job, nodeId) {
@@ -3351,7 +3632,54 @@ module.exports = function (parent) {
                         });
                 }
 
-                return runAttempt();
+                function startWithPreflight() {
+                    if (!job.preflightEnabled || node.fileDelivered) {
+                        return runAttempt();
+                    }
+                    node.status = 'probing';
+                    node.stageText = '⚡ Pre-flight проверка узла...';
+                    self.addAiLog(node, '⚡ Запуск Pre-flight проверки (ПО / свободное место / блокирующие процессы)...');
+                    self.updateMonitorUI(job);
+
+                    return self.runAiPreflightCheck(job, nodeId).then(function (pf) {
+                        if (job.cancelled) return;
+                        if (!pf) {
+                            self.addAiLog(node, '⚠️ Pre-flight проверка не вернула результат — продолжаем развёртывание.');
+                            return runAttempt();
+                        }
+                        if (pf.already_installed && !job.upgradeMode) {
+                            node.bytesTransferred = 0;
+                            node.progress = 100;
+                            node.preflightSkippedTransfer = true;
+                            self.addAiLog(node, '⚡ Уже установлено (' + (pf.app_name || job.expectedName || 'ПО') + (pf.app_version ? (' v' + pf.app_version) : '') + ') — передача файла пропущена (0 байт).');
+                            return self.onAiNodeSuccess(job, nodeId, false).then(function () {
+                                node.stageText = '⚡ Уже установлено' + (node.tagAdded ? ' (тег присвоен)' : '');
+                            });
+                        }
+                        if (pf.low_disk) {
+                            var freeMb = pf.free_bytes !== null && pf.free_bytes !== undefined ? Math.round(pf.free_bytes / (1024 * 1024)) : '?';
+                            var reqMb = pf.required_bytes ? Math.round(pf.required_bytes / (1024 * 1024)) : '?';
+                            node.status = 'failed';
+                            node.stageText = '❌ Недостаточно места на диске';
+                            node.error = 'Недостаточно свободного места: доступно ' + freeMb + ' МБ, требуется ' + reqMb + ' МБ';
+                            self.addAiLog(node, '❌ Pre-flight: ' + node.error + ' — передача файла отменена.');
+                            return;
+                        }
+                        if (Array.isArray(pf.blocking_killed) && pf.blocking_killed.length > 0) {
+                            self.addAiLog(node, '🔪 Pre-flight: закрыты блокирующие процессы: ' + pf.blocking_killed.join(', '));
+                        }
+                        if (Array.isArray(pf.blocking_running) && pf.blocking_running.length > 0) {
+                            node.status = 'skipped';
+                            node.stageText = '⏸️ Пропущен (занят: ' + pf.blocking_running.join(', ') + ')';
+                            node.error = 'Запущены блокирующие процессы: ' + pf.blocking_running.join(', ');
+                            self.addAiLog(node, '⏸️ Pre-flight: ' + node.error + ' — передача файла пропущена.');
+                            return;
+                        }
+                        return runAttempt();
+                    });
+                }
+
+                return startWithPreflight();
             },
 
             onAiNodeSuccess: function (job, nodeId, rebootRequired) {
@@ -3399,7 +3727,7 @@ module.exports = function (parent) {
                     });
                 }
 
-                if (job.autoClean) {
+                if (job.autoClean && node.fileDelivered) {
                     p = p.then(function () {
                         node.stageText = '🧹 Удаление временного файла...';
                         self.updateMonitorUI(job);
@@ -3451,6 +3779,140 @@ module.exports = function (parent) {
                     "$st='failed';if($ok -and ($ec -in @(3010,1641))){$st='installed_reboot_required'}elseif($ok){$st='installed'}elseif((-not $ok) -and ($ec -in @(1618,32))){$st='retry_busy'};",
                     "Write-Output ('RESULT_JSON:'+([ordered]@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$an;app_version=$av;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress))"
                 ].join('');
+            },
+
+            buildWindowsZipWrapperScript: function (opts) {
+                var v = this.validateZipEntryPoint(opts && opts.entryPoint);
+                if (!v.ok) {
+                    throw new Error(v.error);
+                }
+                var fullPath = (opts && opts.fullPath ? String(opts.fullPath) : '').replace(/'/g, "''");
+                var entryRel = v.winPath.replace(/'/g, "''");
+                var runArgs = (opts && opts.runArgs ? String(opts.runArgs) : '').replace(/'/g, "''");
+                var expectedName = (opts && opts.expectedName ? String(opts.expectedName) : '').replace(/'/g, "''");
+                var expectedVersion = (opts && opts.expectedVersion ? String(opts.expectedVersion) : '').replace(/'/g, "''");
+                var expectedFile = (opts && opts.expectedFile ? String(opts.expectedFile) : '').replace(/'/g, "''");
+
+                return [
+                    "[Console]::OutputEncoding=$OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';",
+                    "$f='" + fullPath + "';$epr='" + entryRel + "';$a='" + runArgs + "';$en='" + expectedName + "';$ev='" + expectedVersion + "';$ef='" + expectedFile + "';",
+                    "function g{$m=@{};$x='\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';@(\"HKLM:\\SOFTWARE$x\",\"HKLM:\\SOFTWARE\\WOW6432Node$x\",\"HKCU:\\SOFTWARE$x\")|%{gp $_ -EA 0}|%{if($_.PSPath){$m[$_.PSPath]=@{N=$_.DisplayName;V=$_.DisplayVersion}}};$m};",
+                    "function gs{$s=@{};gsv -EA 0|%{$s[$_.Name]=$_.DisplayName};$s};",
+                    "$b=g;$bs=gs;$gid=\"$PID$(Get-Random)\";$tp=$env:TEMP;$xd=\"$tp\\md_$gid\";$so=\"$tp\\o_$gid.log\";$se=\"$tp\\e_$gid.log\";$lf=$null;$ec=0;$pe=$null;$ok=$false;$an=$null;$av=$null;$fv=$false;$sc=0;",
+                    "try{Add-Type -A System.IO.Compression.FileSystem;[IO.Compression.ZipFile]::ExtractToDirectory($f,$xd);$ep=Join-Path $xd $epr;if($ep.Contains('..') -or -not(Test-Path -LP $ep)){throw 'Bad entry'};$el=$ep.ToLower();$sc=($el -match '\\.(ps1|bat|cmd)$');",
+                    "$sp=@{Pas=$true;Wa=$true;Wi='Hidden';RedirectStandardOutput=$so;RedirectStandardError=$se};",
+                    "if($el.EndsWith('.msi')){$lf=\"$tp\\md_$gid.log\";$mf=if($a){$a}else{'/qn /norestart'};$p=saps msiexec \"/i `\"$ep`\" $mf /L*V `\"$lf`\"\" -Pas -Wa -Wi Hidden}",
+                    "elseif($el.EndsWith('.ps1')){$sp.FilePath='powershell.exe';$sp.ArgumentList=\"-NoP -NonI -EP Bypass -File `\"$ep`\"\"+(if($a){\" $a\"}else{''});$p=saps @sp}",
+                    "elseif($el -match '\\.(bat|cmd)$'){$sp.FilePath='cmd.exe';$sp.ArgumentList=if($a){\"/d /s /c `\"`\"$ep`\" $a`\"\"}else{\"/d /s /c `\"`\"$ep`\"`\"\"};$p=saps @sp}",
+                    "else{$sp.FilePath=$ep;if($a){$sp.ArgumentList=$a};$p=saps @sp};",
+                    "if($p -and $null -ne $p.ExitCode){$ec=$p.ExitCode};",
+                    "if($sc){if($ec -eq 0){$ok=$true};if($ef){$fv=Test-Path -LP $ef;if(-not $fv){$ok=$false}}}else{for($t=0;$t -le 45;$t+=3){$af=g;foreach($k in $af.Keys){$e=$af[$k];if(-not $e.N){continue};if((-not $b[$k]) -or ($b[$k].V -ne $e.V) -or ($en -and $ev -and ($e.N -like \"*$en*\") -and ($e.V -eq $ev))){$ok=$true;$an=$e.N;$av=if($e.V){$e.V}else{$null};break}};if(-not $ok){$as=gs;foreach($sk in $as.Keys){if(-not $bs[$sk]){$ok=$true;$an='Service: '+$as[$sk];break}}};if($ef -and (Test-Path -LP $ef)){$fv=$true;$ok=$true};if($ok){break};if($t -lt 45){sleep 3}}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "$lt=if(-not $ok -or $sc){$pts=@($lf,$se,$so|?{$_ -and (Test-Path $_)}|%{gc $_ -Tail 10 -EA 0});if($pts){($pts|select -Last 15) -join \"`n\"}else{$pe}};",
+                    "rm $xd -Recurse -Force -EA 0;rm $so,$se -Force -EA 0;",
+                    "$st='failed';if($ok -and ($ec -in @(3010,1641))){$st='installed_reboot_required'}elseif($ok){$st='installed'}elseif((-not $ok) -and ($ec -in @(1618,32))){$st='retry_busy'};",
+                    "'RESULT_JSON:'+(@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$an;app_version=$av;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress)"
+                ].join('');
+            },
+
+            parseBlockingProcessesList: function (raw) {
+                if (Array.isArray(raw)) {
+                    return raw.map(function (s) { return String(s || '').trim(); }).filter(function (s) { return /^[A-Za-z0-9._\-]+$/.test(s); });
+                }
+                return String(raw || '').split(/[,;\r\n]+/).map(function (s) { return s.trim(); }).filter(function (s) { return /^[A-Za-z0-9._\-]+$/.test(s); });
+            },
+
+            buildWindowsPreflightScript: function (opts) {
+                var expectedName = (opts && opts.expectedName ? String(opts.expectedName) : '').replace(/'/g, "''");
+                var expectedVersion = (opts && opts.expectedVersion ? String(opts.expectedVersion) : '').replace(/'/g, "''");
+                var upgradeMode = (opts && opts.upgradeMode) ? '1' : '0';
+                var destPath = (opts && opts.destPath ? String(opts.destPath) : 'C:\\Temp').replace(/'/g, "''");
+                var requiredBytes = Math.max(0, Number((opts && opts.requiredBytes) || 0) || 0);
+                var procs = this.parseBlockingProcessesList(opts && opts.blockingProcesses);
+                var procMode = (opts && opts.blockingProcessMode === 'kill') ? 'kill' : 'skip';
+                var procLiterals = procs.map(function (p) { return "'" + p.replace(/\.exe$/i, '').replace(/'/g, "''") + "'"; }).join(',');
+
+                return [
+                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';",
+                    "$en='" + expectedName + "';$ev='" + expectedVersion + "';$up='" + upgradeMode + "';$dp='" + destPath + "';$rb=[int64]" + requiredBytes + ";$pm='" + procMode + "';$ps=@(" + procLiterals + ");",
+                    "$alr=$false;$an=$null;$av=$null;",
+                    "if($en -and $up -ne '1'){foreach($p in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')){gp $p -EA 0|%{if($_.DisplayName -and ($_.DisplayName -like \"*$en*\") -and (-not $ev -or [string]$_.DisplayVersion -eq $ev)){$alr=$true;$an=[string]$_.DisplayName;$av=if($_.DisplayVersion){[string]$_.DisplayVersion}else{$null};break}};if($alr){break}}};",
+                    "$drv=if($dp -match '^([A-Za-z]):'){$matches[1]}elseif($env:SystemDrive){$env:SystemDrive.Substring(0,1)}else{'C'};",
+                    "$dObj=Get-PSDrive -Name $drv -EA 0;$fb=if($dObj -and $null -ne $dObj.Free){[int64]$dObj.Free}else{$null};$ld=($null -ne $fb -and $rb -gt 0 -and $fb -lt $rb);",
+                    "$br=@();$bk=@();",
+                    "if($ps.Count -gt 0){$found=@(Get-Process -Name $ps -EA 0|Select-Object -ExpandProperty ProcessName -Unique);if($found.Count -gt 0){if($pm -eq 'kill'){Stop-Process -Name $found -Force -EA 0;Start-Sleep -Milliseconds 300;$rem=@(Get-Process -Name $found -EA 0|Select-Object -ExpandProperty ProcessName -Unique);$bk=@($found|Where-Object{$rem -notcontains $_});$br=$rem}else{$br=$found}}};",
+                    "Write-Output ('RESULT_JSON:'+([ordered]@{already_installed=[bool]$alr;app_name=$an;app_version=$av;free_bytes=$fb;required_bytes=$rb;low_disk=[bool]$ld;blocking_running=@($br);blocking_killed=@($bk)}|ConvertTo-Json -Compress))"
+                ].join('');
+            },
+
+            buildLinuxPreflightCommand: function (opts) {
+                var destPath = (opts && opts.destPath ? String(opts.destPath) : '/tmp').replace(/'/g, "'\\''");
+                var requiredBytes = Math.max(0, Number((opts && opts.requiredBytes) || 0) || 0);
+                var procs = this.parseBlockingProcessesList(opts && opts.blockingProcesses);
+                var procMode = (opts && opts.blockingProcessMode === 'kill') ? 'kill' : 'skip';
+                var procCheck = '';
+                if (procs.length > 0) {
+                    var safeList = procs.map(function (p) { return p.replace(/'/g, "'\\''"); }).join(' ');
+                    procCheck = "for p in " + safeList + "; do if pgrep -x \"$p\" >/dev/null 2>&1; then " +
+                        (procMode === 'kill'
+                            ? "pkill -9 -x \"$p\" >/dev/null 2>&1; if pgrep -x \"$p\" >/dev/null 2>&1; then md_br=\"$md_br${md_br:+,}\\\"$p\\\"\"; else md_bk=\"$md_bk${md_bk:+,}\\\"$p\\\"\"; fi;"
+                            : "md_br=\"$md_br${md_br:+,}\\\"$p\\\"\";") +
+                        " fi; done;";
+                }
+                return "md_fb=$(df -B1 '" + destPath + "' 2>/dev/null | awk 'NR==2{print $4}'); [ -z \"$md_fb\" ] && md_fb=$(df -B1 /tmp 2>/dev/null | awk 'NR==2{print $4}'); md_ld=false; if [ -n \"$md_fb\" ] && [ \"$md_fb\" -lt " + requiredBytes + " ] 2>/dev/null; then md_ld=true; fi; md_br=''; md_bk=''; " + procCheck + " printf '\\nRESULT_JSON:{\"already_installed\":false,\"app_name\":null,\"app_version\":null,\"free_bytes\":%s,\"required_bytes\":%d,\"low_disk\":%s,\"blocking_running\":[%s],\"blocking_killed\":[%s]}\\n' \"${md_fb:-0}\" " + requiredBytes + " \"$md_ld\" \"$md_br\" \"$md_bk\"";
+            },
+
+            runAiPreflightCheck: function (job, nodeId) {
+                var self = this;
+                var node = job.nodes[nodeId];
+                var target = self.getNativeTarget(job, node);
+                var isZip = (job.fileName || '').toLowerCase().endsWith('.zip');
+                var requiredBytes = ((isZip ? 3 : 2) * (job.fileSize || 0)) + (100 * 1024 * 1024);
+                var preflightOpts = {
+                    expectedName: job.expectedName || '',
+                    expectedVersion: job.expectedVersion || '',
+                    upgradeMode: !!job.upgradeMode,
+                    destPath: target.directory || (target.isWindows ? 'C:\\Temp' : '/tmp'),
+                    requiredBytes: requiredBytes,
+                    blockingProcesses: job.blockingProcesses || [],
+                    blockingProcessMode: job.blockingProcessMode || 'skip'
+                };
+                var command = target.isWindows
+                    ? ('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + self.encodePowerShellUtf16LE(self.buildWindowsPreflightScript(preflightOpts)))
+                    : self.buildLinuxPreflightCommand(preflightOpts);
+
+                return new Promise(function (resolve) {
+                    var socket = (typeof meshserver !== 'undefined' && meshserver) ? meshserver.socket : null;
+                    if (!socket || !socket.addEventListener || !socket.removeEventListener) {
+                        return resolve(null);
+                    }
+                    var token = Array.from(crypto.getRandomValues(new Uint8Array(12)), function (x) { return x.toString(16).padStart(2, '0'); }).join('');
+                    var responseId = 'multideploy-ai-pre-' + token;
+                    var done = false;
+                    var timer;
+                    function finish(res) {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        socket.removeEventListener('message', onMessage);
+                        resolve(res);
+                    }
+                    function onMessage(event) {
+                        var message;
+                        try { message = JSON.parse(event.data); } catch (e) { return; }
+                        if (message.responseid !== responseId) return;
+                        if (message.action === 'runcommands') {
+                            if (message.result !== 'OK') finish(null);
+                            return;
+                        }
+                        if (message.action !== 'msg' || message.type !== 'runcommands') return;
+                        finish(self.parseWrapperResultJson(String(message.result || '')));
+                    }
+                    socket.addEventListener('message', onMessage);
+                    timer = setTimeout(function () { finish(null); }, 30000);
+                    try {
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, reply: true, responseid: responseId });
+                    } catch (e) { finish(null); }
+                });
             },
 
             buildWindowsScriptWrapperScript: function (opts) {
@@ -3565,6 +4027,7 @@ module.exports = function (parent) {
                 var wrapperTimeoutMs = isScriptMode ? Math.max(600000, ((job.scriptTimeout || 120) + 30) * 1000) : 600000;
 
                 if (target.isWindows) {
+                    var isZip = (job.fileName || '').toLowerCase().endsWith('.zip') || !!job.zipEntryPoint;
                     var script = isScriptMode
                         ? self.buildWindowsScriptWrapperScript({
                             fullPath: target.fullPath,
@@ -3576,13 +4039,22 @@ module.exports = function (parent) {
                             nodeName: node.name || '',
                             nodeIp: node.ip || ''
                         })
-                        : self.buildWindowsInstallWrapperScript({
-                            fullPath: target.fullPath,
-                            runArgs: installArgs,
-                            expectedName: job.expectedName || '',
-                            expectedVersion: job.expectedVersion || '',
-                            expectedFile: job.expectedFile || ''
-                        });
+                        : (isZip
+                            ? self.buildWindowsZipWrapperScript({
+                                fullPath: target.fullPath,
+                                entryPoint: job.zipEntryPoint,
+                                runArgs: installArgs,
+                                expectedName: job.expectedName || '',
+                                expectedVersion: job.expectedVersion || '',
+                                expectedFile: job.expectedFile || ''
+                            })
+                            : self.buildWindowsInstallWrapperScript({
+                                fullPath: target.fullPath,
+                                runArgs: installArgs,
+                                expectedName: job.expectedName || '',
+                                expectedVersion: job.expectedVersion || '',
+                                expectedFile: job.expectedFile || ''
+                            }));
                     command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + self.encodePowerShellUtf16LE(script);
                 } else if (isScriptMode) {
                     command = self.buildLinuxScriptWrapperCommand({
@@ -4073,7 +4545,7 @@ module.exports = function (parent) {
                 if (f === 'all') return true;
                 if (f === 'completed') return nodeState.status === 'completed';
                 if (f === 'failed') return nodeState.status === 'failed';
-                if (f === 'progress') return nodeState.status !== 'completed' && nodeState.status !== 'failed';
+                if (f === 'progress') return nodeState.status !== 'completed' && nodeState.status !== 'failed' && nodeState.status !== 'skipped';
                 return true;
             },
 
@@ -5116,6 +5588,9 @@ module.exports = function (parent) {
                     <button class="md-btn md-btn-danger" id="md-cancel-btn" onclick="window.MultiDeployPlugin.cancelCurrentJob()">
                         ⏹️ Отменить
                     </button>
+                    <button class="md-btn md-btn-ai" id="md-resume-canary-btn" onclick="window.MultiDeployPlugin.resumeCanaryJob()" style="display: none;">
+                        ▶️ Продолжить раскатку (Canary)
+                    </button>
                     <button class="md-btn md-btn-secondary" id="md-retry-btn" onclick="window.MultiDeployPlugin.retryFailedCurrentJob()" style="display: none;">
                         🔁 Повторить неудачные
                     </button>
@@ -5230,6 +5705,8 @@ module.exports = function (parent) {
                         } else if (n.status === 'failed') {
                             failCount++;
                             badge = '<span class="md-badge md-badge-failed">❌ Сбой</span>';
+                        } else if (n.status === 'skipped') {
+                            badge = '<span class="md-badge md-badge-queued" style="background: #334155; color: #cbd5e1;">⏸️ Пропущен</span>';
                         } else {
                             inProgCount++;
                             badge = '<span class="md-badge md-badge-queued">⏳ В очереди</span>';
@@ -5359,9 +5836,11 @@ module.exports = function (parent) {
 
                 var retryBtn = document.getElementById('md-retry-btn');
                 var cancelBtn = document.getElementById('md-cancel-btn');
+                var resumeCanaryBtn = document.getElementById('md-resume-canary-btn');
 
+                if (resumeCanaryBtn) resumeCanaryBtn.style.display = (job.status === 'paused_canary') ? 'inline-block' : 'none';
                 if (failCount > 0 && retryBtn) retryBtn.style.display = 'inline-block';
-                if (inProgCount === 0 && cancelBtn) cancelBtn.style.display = 'none';
+                if (inProgCount === 0 && job.status !== 'paused_canary' && cancelBtn) cancelBtn.style.display = 'none';
 
                 var activeCounter = document.getElementById('md-active-counter');
                 if (activeCounter) activeCounter.innerText = inProgCount;
@@ -5414,9 +5893,11 @@ module.exports = function (parent) {
 
                 var retryBtn = document.getElementById('md-retry-btn');
                 var cancelBtn = document.getElementById('md-cancel-btn');
+                var resumeCanaryBtn = document.getElementById('md-resume-canary-btn');
 
+                if (resumeCanaryBtn) resumeCanaryBtn.style.display = (job.status === 'paused_canary') ? 'inline-block' : 'none';
                 if (failCount > 0 && retryBtn) retryBtn.style.display = 'inline-block';
-                if (inProgCount === 0 && cancelBtn) cancelBtn.style.display = 'none';
+                if (inProgCount === 0 && job.status !== 'paused_canary' && cancelBtn) cancelBtn.style.display = 'none';
 
                 var activeCounter = document.getElementById('md-active-counter');
                 if (activeCounter) activeCounter.innerText = inProgCount;

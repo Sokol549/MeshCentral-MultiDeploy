@@ -1425,7 +1425,215 @@ async function runTests() {
         assert(resEnvLinux.log_tail.includes('NAME=' + trickyName + '|IP=' + trickyIp), 'Linux script must receive exact uncorrupted MD_NODE_NAME and MD_NODE_IP');
         console.log('✅ MD_NODE_NAME & MD_NODE_IP escaping & injection safety verified');
 
-        console.log('\n🎉 ALL 27 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // 28. Stage 4: .zip distribution parser, path traversal guard & Zip wrapper validation
+        console.log('\n[Test 28] Testing .zip Central Directory parser, entryPoint traversal guard & Zip wrapper...');
+        function buildInMemoryZip(entries) {
+            const localChunks = [];
+            const cdChunks = [];
+            let offset = 0;
+            for (const entry of entries) {
+                const nameBuf = Buffer.from(entry.name, 'utf8');
+                const dataBuf = Buffer.from(entry.content || '', 'utf8');
+                const lfh = Buffer.alloc(30 + nameBuf.length);
+                lfh.writeUInt32LE(0x04034b50, 0);
+                lfh.writeUInt16LE(20, 4);
+                lfh.writeUInt16LE(0x0800, 6);
+                lfh.writeUInt16LE(0, 8);
+                lfh.writeUInt32LE(dataBuf.length, 18);
+                lfh.writeUInt32LE(dataBuf.length, 22);
+                lfh.writeUInt16LE(nameBuf.length, 26);
+                lfh.writeUInt16LE(0, 28);
+                nameBuf.copy(lfh, 30);
+                localChunks.push(lfh, dataBuf);
+
+                const cdh = Buffer.alloc(46 + nameBuf.length);
+                cdh.writeUInt32LE(0x02014b50, 0);
+                cdh.writeUInt16LE(20, 4);
+                cdh.writeUInt16LE(20, 6);
+                cdh.writeUInt16LE(0x0800, 8);
+                cdh.writeUInt16LE(0, 10);
+                cdh.writeUInt32LE(dataBuf.length, 20);
+                cdh.writeUInt32LE(dataBuf.length, 24);
+                cdh.writeUInt16LE(nameBuf.length, 28);
+                cdh.writeUInt16LE(0, 30);
+                cdh.writeUInt16LE(0, 32);
+                cdh.writeUInt32LE(offset, 42);
+                nameBuf.copy(cdh, 46);
+                cdChunks.push(cdh);
+
+                offset += lfh.length + dataBuf.length;
+            }
+            const cdBuf = Buffer.concat(cdChunks);
+            const eocd = Buffer.alloc(22);
+            eocd.writeUInt32LE(0x06054b50, 0);
+            eocd.writeUInt16LE(entries.length, 8);
+            eocd.writeUInt16LE(entries.length, 10);
+            eocd.writeUInt32LE(cdBuf.length, 12);
+            eocd.writeUInt32LE(offset, 16);
+            return Buffer.concat([...localChunks, cdBuf, eocd]);
+        }
+
+        const testZipBuf = buildInMemoryZip([
+            { name: '1c/setup.exe', content: 'MZ' },
+            { name: 'install.ps1', content: 'Write-Output ok' },
+            { name: 'sub/пакет.msi', content: 'MSI' },
+            { name: 'readme.txt', content: 'hello' },
+            { name: '../evil.exe', content: 'bad' }
+        ]);
+        const parsedZip = ui.parseZipEntries(testZipBuf);
+        assert.strictEqual(parsedZip.ok, true);
+        assert.deepStrictEqual(parsedZip.executables, ['1c/setup.exe', 'install.ps1', 'sub/пакет.msi']);
+        assert.strictEqual(ui.validateZipEntryPoint('../../cmd.exe').ok, false, 'Path traversal entryPoint must be rejected');
+        assert.throws(() => {
+            ui.buildWindowsZipWrapperScript({ fullPath: 'C:\\Temp\\pkg.zip', entryPoint: '../../cmd.exe' });
+        }, /Path Traversal/i);
+        const zipPsScript = ui.buildWindowsZipWrapperScript({
+            fullPath: 'C:\\Temp\\1c_pkg.zip',
+            entryPoint: '1c/setup.exe',
+            runArgs: '/S',
+            expectedName: '1C',
+            expectedVersion: '8.3.25'
+        });
+        const zipPsVal = validatePowerShellScript(zipPsScript);
+        assert.strictEqual(zipPsVal.valid, true, 'ZIP wrapper failed validation: ' + zipPsVal.errors.join('; '));
+        assert(zipPsVal.cmdLength < 7500, 'ZIP wrapper command must be < 7500 chars, got ' + zipPsVal.cmdLength);
+        assert(zipPsScript.includes('ExtractToDirectory') && zipPsScript.includes('1c\\setup.exe') && zipPsScript.includes('rm $xd -Recurse'));
+        console.log(`✅ .zip parser, traversal guard & Zip wrapper verified (cmdLength=${zipPsVal.cmdLength} < 7500)`);
+
+        // 29. Stage 4: Pre-flight checks (already_installed, low_disk, blocking_processes skip)
+        console.log('\n[Test 29] Testing Pre-flight checks before file transfer...');
+        const pfScript = ui.buildWindowsPreflightScript({
+            expectedName: '1C:Enterprise',
+            expectedVersion: '8.3.25',
+            upgradeMode: false,
+            destPath: 'C:\\Temp',
+            requiredBytes: 500 * 1024 * 1024,
+            blockingProcesses: ['1cv8.exe', '1cv8c.exe'],
+            blockingProcessMode: 'skip'
+        });
+        const pfVal = validatePowerShellScript(pfScript);
+        assert.strictEqual(pfVal.valid, true, 'Preflight script failed validation: ' + pfVal.errors.join('; '));
+
+        const origSendNative = ui.sendNativeFile;
+        const origRunPreflight = ui.runAiPreflightCheck;
+        const origSendServerAction = ui.sendServerAction;
+        const origCleanRemote = ui.cleanRemoteFile;
+        let pfTransferCount = 0;
+        let pfTagAdded = false;
+        ui.sendNativeFile = async () => { pfTransferCount++; };
+        ui.cleanRemoteFile = async () => {};
+        ui.sendServerAction = async (act, data) => {
+            if (act === 'addTag') { pfTagAdded = true; return { ok: true }; }
+            return { ok: true };
+        };
+
+        // Case A: already_installed -> 0 bytes transferred, completed + tag
+        ui.runAiPreflightCheck = async () => ({
+            already_installed: true, app_name: '1C:Enterprise', app_version: '8.3.25',
+            free_bytes: 10e9, required_bytes: 5e8, low_disk: false, blocking_running: [], blocking_killed: []
+        });
+        const pfJobA = {
+            jobId: 'pf_a', isAiAgent: true, mode: 'install', fileName: 'setup.exe', fileSize: 1024,
+            destPath: 'C:\\Temp', expectedName: '1C:Enterprise', expectedVersion: '8.3.25',
+            tag: '1C_ok', autoClean: true, preflightEnabled: true, upgradeMode: false,
+            nodes: { n1: { nodeId: 'n1', name: 'PC1', os: 'Windows', status: 'queued', attempts: 1, log: [] } }
+        };
+        await ui.processAiNode(pfJobA, 'n1');
+        assert.strictEqual(pfTransferCount, 0, 'Already installed must skip file transfer');
+        assert.strictEqual(pfJobA.nodes.n1.status, 'completed');
+        assert.strictEqual(pfTagAdded, true, 'Tag must be added when already_installed');
+
+        // Case B: low_disk -> 0 bytes transferred, failed
+        ui.runAiPreflightCheck = async () => ({
+            already_installed: false, low_disk: true, free_bytes: 1024, required_bytes: 5e8, blocking_running: []
+        });
+        const pfJobB = {
+            jobId: 'pf_b', isAiAgent: true, mode: 'install', fileName: 'setup.exe', fileSize: 1024,
+            destPath: 'C:\\Temp', preflightEnabled: true,
+            nodes: { n2: { nodeId: 'n2', name: 'PC2', os: 'Windows', status: 'queued', attempts: 1, log: [] } }
+        };
+        await ui.processAiNode(pfJobB, 'n2');
+        assert.strictEqual(pfTransferCount, 0, 'Low disk must stop before file transfer');
+        assert.strictEqual(pfJobB.nodes.n2.status, 'failed');
+
+        // Case C: blocking_running in skip mode -> 0 bytes transferred, skipped
+        ui.runAiPreflightCheck = async () => ({
+            already_installed: false, low_disk: false, blocking_running: ['1cv8']
+        });
+        const pfJobC = {
+            jobId: 'pf_c', isAiAgent: true, mode: 'install', fileName: 'setup.exe', fileSize: 1024,
+            destPath: 'C:\\Temp', preflightEnabled: true, blockingProcesses: ['1cv8.exe'], blockingProcessMode: 'skip',
+            nodes: { n3: { nodeId: 'n3', name: 'PC3', os: 'Windows', status: 'queued', attempts: 1, log: [] } }
+        };
+        await ui.processAiNode(pfJobC, 'n3');
+        assert.strictEqual(pfTransferCount, 0, 'Blocking process (skip) must stop before file transfer');
+        assert.strictEqual(pfJobC.nodes.n3.status, 'skipped');
+
+        ui.sendNativeFile = origSendNative;
+        ui.runAiPreflightCheck = origRunPreflight;
+        ui.sendServerAction = origSendServerAction;
+        ui.cleanRemoteFile = origCleanRemote;
+        console.log('✅ Pre-flight checks (already_installed, low_disk, blocking_processes) verified');
+
+        // 30. Stage 4: Canary Rollout (pause on 100% canary fail, auto-continue on canary success)
+        console.log('\n[Test 30] Testing Canary Rollout (canaryCount=2 on 6 nodes)...');
+        const origProcessAiNode = ui.processAiNode;
+        const origStoreHist = ui.storeNativeHistory;
+        const origGenReport = ui.generateAiReport;
+        ui.storeNativeHistory = () => {};
+        ui.generateAiReport = () => {};
+
+        function makeCanaryJob(id) {
+            const nodes = {};
+            for (let i = 1; i <= 6; i++) {
+                nodes['c' + i] = { nodeId: 'c' + i, name: 'PC' + i, os: 'Windows', status: 'queued', attempts: 1, log: [] };
+            }
+            return {
+                jobId: id, isAiAgent: true, mode: 'install', fileName: 'app.exe', fileSize: 100,
+                runArgs: '/S', canaryCount: 2, maxConcurrent: 2, activeTransfers: 0, totalCount: 6,
+                status: 'in_progress', cancelled: false, nodes
+            };
+        }
+
+        // Case A: first 2 canary nodes fail -> job pauses as paused_canary, remaining 4 stay queued
+        const canaryProcessedFail = [];
+        ui.processAiNode = async (job, nodeId) => {
+            canaryProcessedFail.push(nodeId);
+            job.nodes[nodeId].status = 'failed';
+        };
+        const cJobFail = makeCanaryJob('canary_fail');
+        ui.startAiDeploymentExecution(cJobFail);
+        await new Promise(r => setTimeout(r, 40));
+        assert.strictEqual(cJobFail.status, 'paused_canary', 'Job must pause in paused_canary when all canary nodes fail');
+        assert.deepStrictEqual(canaryProcessedFail, ['c1', 'c2'], 'Only first 2 canary nodes must run');
+        assert.strictEqual(cJobFail.nodes.c3.status, 'queued');
+        assert.strictEqual(cJobFail.nodes.c6.status, 'queued');
+
+        // Case B: canary succeeds & sets verifiedWorkingArgs -> automatically rolls out remaining 4 nodes
+        const canaryProcessedOk = [];
+        const argsSeen = {};
+        ui.processAiNode = async (job, nodeId) => {
+            canaryProcessedOk.push(nodeId);
+            argsSeen[nodeId] = job.verifiedWorkingArgs || job.runArgs;
+            if (nodeId === 'c1') {
+                job.verifiedWorkingArgs = '/VERYSILENT';
+            }
+            job.nodes[nodeId].status = 'completed';
+        };
+        const cJobOk = makeCanaryJob('canary_ok');
+        ui.startAiDeploymentExecution(cJobOk);
+        await new Promise(r => setTimeout(r, 60));
+        assert.strictEqual(cJobOk.status, 'completed', 'Job must complete all 6 nodes when canary succeeds');
+        assert.strictEqual(canaryProcessedOk.length, 6, 'All 6 nodes must be processed');
+        assert.strictEqual(argsSeen.c3, '/VERYSILENT', 'Remaining nodes must inherit verifiedWorkingArgs from canary');
+        assert.strictEqual(argsSeen.c6, '/VERYSILENT');
+
+        ui.processAiNode = origProcessAiNode;
+        ui.storeNativeHistory = origStoreHist;
+        ui.generateAiReport = origGenReport;
+        console.log('✅ Canary Rollout (paused_canary & auto-rollout) verified');
+
+        console.log('\n🎉 ALL 30 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {
