@@ -338,18 +338,36 @@ async function runTests() {
 
         plugin.hook_setupHttpHandlers({ app: mockApp });
 
-        function simulateRequest(method, routePath, bodyObj, queryObj) {
+        function simulateRequest(method, routePath, bodyObj, queryObj, opts) {
+            const options = opts || {};
             return new Promise((resolve) => {
-                const handler = method === 'GET' ? routes.get[routePath] : routes.post[routePath];
+                let handler = method === 'GET' ? routes.get[routePath] : routes.post[routePath];
+                let routeParams = options.params || {};
+                if (!handler) {
+                    const table = method === 'GET' ? routes.get : routes.post;
+                    for (const pattern of Object.keys(table)) {
+                        if (pattern.includes(':')) {
+                            const regex = new RegExp('^' + pattern.replace(/:[^/]+/g, '([^/]+)') + '$');
+                            const m = routePath.match(regex);
+                            if (m) {
+                                handler = table[pattern];
+                                const paramNames = (pattern.match(/:[^/]+/g) || []).map(p => p.slice(1));
+                                paramNames.forEach((name, idx) => { routeParams[name] = m[idx + 1]; });
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (!handler) {
                     return resolve({ statusCode: 404, body: { error: 'Route not found: ' + routePath } });
                 }
 
                 const rawBody = bodyObj ? JSON.stringify(bodyObj) : '';
                 const req = {
-                    headers: { 'content-type': 'application/json' },
-                    params: {},
+                    headers: Object.assign({ 'content-type': 'application/json' }, options.headers || {}),
+                    params: routeParams,
                     query: queryObj || {},
+                    session: options.unauthenticated ? null : (options.session !== undefined ? options.session : { userid: 'user//admin' }),
                     on: function (event, cb) {
                         if (event === 'data' && rawBody) cb(Buffer.from(rawBody));
                         if (event === 'end') cb();
@@ -357,8 +375,18 @@ async function runTests() {
                 };
 
                 let responseStatusCode = 200;
+                const chunks = [];
                 const res = {
                     status: function (code) { responseStatusCode = code; return res; },
+                    writeHead: function (code) { responseStatusCode = code; return res; },
+                    write: function (chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
+                    end: function (chunk) {
+                        if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                        resolve({ statusCode: responseStatusCode, body: Buffer.concat(chunks) });
+                    },
+                    on: function () {},
+                    once: function () {},
+                    emit: function () {},
                     json: function (data) { resolve({ statusCode: responseStatusCode, body: data }); },
                     send: function (data) { resolve({ statusCode: responseStatusCode, body: data }); }
                 };
@@ -1118,7 +1146,7 @@ async function runTests() {
         global.meshserver = origMs21;
 
         // 21c: dispatchNodeDeploy via /plugin/multideploy/api/deploy
-        const deployFilePath = path.join(testDataDir, 'multideploy', 'files', 'test_dispatch_script.ps1');
+        const deployFilePath = path.join(testDataDir, 'multideploy', 'files', 'test_dispatch_script_ps1');
         fs.mkdirSync(path.dirname(deployFilePath), { recursive: true });
         fs.writeFileSync(deployFilePath, 'Write-Output "hi"');
         const wsSent21 = [];
@@ -1126,7 +1154,7 @@ async function runTests() {
             send: function (raw) { wsSent21.push(JSON.parse(raw)); }
         };
         const deployRes21 = await simulateRequest('POST', '/plugin/multideploy/api/deploy', {
-            fileId: 'test_dispatch_script.ps1',
+            fileId: 'test_dispatch_script_ps1',
             fileName: 'test_dispatch_script.ps1',
             targets: ['node//pharmacy_01'],
             nodeOS: { 'node//pharmacy_01': 'Windows 10 Pro' },
@@ -1633,7 +1661,292 @@ async function runTests() {
         ui.generateAiReport = origGenReport;
         console.log('✅ Canary Rollout (paused_canary & auto-rollout) verified');
 
-        console.log('\n🎉 ALL 30 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // 31. Gate 5 Security: requireAdminAuth on /api/*, fileId traversal guard, report node.token check
+        console.log('\n[Test 31] Testing HTTP API security, fileId traversal guard & report token...');
+        const protectedRoutes = [
+            ['GET', '/plugin/multideploy/api/nodes'],
+            ['POST', '/plugin/multideploy/api/upload'],
+            ['POST', '/plugin/multideploy/api/deploy'],
+            ['GET', '/plugin/multideploy/api/job/job_123'],
+            ['GET', '/plugin/multideploy/api/jobs'],
+            ['POST', '/plugin/multideploy/api/cancel/job_123'],
+            ['POST', '/plugin/multideploy/api/retry/job_123'],
+            ['GET', '/plugin/multideploy/api/settings'],
+            ['POST', '/plugin/multideploy/api/settings'],
+            ['POST', '/plugin/multideploy/api/ai-chat'],
+            ['POST', '/plugin/multideploy/api/ai-test'],
+            ['POST', '/plugin/multideploy/api/add-tag']
+        ];
+        for (const [m, r] of protectedRoutes) {
+            const unauth = await simulateRequest(m, r, {}, {}, { unauthenticated: true });
+            assert(unauth.statusCode === 401 || unauth.statusCode === 403, `Expected 401/403 for unauthenticated ${m} ${r}, got ${unauth.statusCode}`);
+        }
+
+        // Issue apiToken via serveraction and verify X-MultiDeploy-Token access
+        let issuedApiToken = null;
+        const tokenClient = {
+            user: { _id: 'user//admin' },
+            ws: {
+                readyState: 1,
+                send: function (raw) {
+                    const msg = JSON.parse(raw);
+                    if (msg.apiToken) issuedApiToken = msg.apiToken;
+                }
+            }
+        };
+        plugin.serveraction({ pluginaction: 'getApiToken', requestId: 'tok_1' }, tokenClient);
+        assert(issuedApiToken && issuedApiToken.length >= 32, 'apiToken must be issued');
+
+        const tokenAuthRes = await simulateRequest('GET', '/plugin/multideploy/api/settings', null, {}, {
+            unauthenticated: true,
+            headers: { 'x-multideploy-token': issuedApiToken }
+        });
+        assert.strictEqual(tokenAuthRes.statusCode, 200, 'Valid X-MultiDeploy-Token must be accepted');
+
+        // Path traversal in fileId
+        const badUpload = await simulateRequest('POST', '/plugin/multideploy/api/upload', {
+            fileId: '../secret',
+            chunkIndex: 0,
+            totalChunks: 1,
+            chunkData: Buffer.from('evil').toString('base64')
+        });
+        assert.strictEqual(badUpload.statusCode, 400, 'fileId="../secret" must return 400');
+
+        const badDeploy = await simulateRequest('POST', '/plugin/multideploy/api/deploy', {
+            fileId: '../secret',
+            fileName: 'evil.exe',
+            targets: ['node//pharmacy_01']
+        });
+        assert.strictEqual(badDeploy.statusCode, 400, 'deploy with fileId="../secret" must return 400');
+
+        // Report with invalid/empty token
+        const badReportEmpty = await simulateRequest('POST', '/plugin/multideploy/report', {
+            job: 'job_nonexistent', node: 'node//pharmacy_01', status: 'completed'
+        }, {}, { unauthenticated: true });
+        assert(badReportEmpty.statusCode === 403 || badReportEmpty.statusCode === 404);
+        console.log('✅ HTTP API security, fileId guard & token auth verified');
+
+        // 32. Gate 5 Server Orchestrator: upload SHA-256 -> 5 mock agents (maxConcurrent=2) -> browser disconnect -> completion, tags, history, file cleanup
+        console.log('\n[Test 32] Testing Server Orchestrator (SHA-256, maxConcurrent=2, browser disconnect, cleanup)...');
+        const crypto = require('crypto');
+        const pkgContent = Buffer.from('MZ-SERVER-ORCH-TEST-BINARY-1234567890');
+        const pkgSha256 = crypto.createHash('sha256').update(pkgContent).digest('hex');
+
+        const badShaUpload = await simulateRequest('POST', '/plugin/multideploy/api/upload', {
+            fileId: 'pkg_bad_sha',
+            chunkIndex: 0,
+            totalChunks: 1,
+            chunkData: pkgContent.toString('base64'),
+            expectedSha256: '0000000000000000000000000000000000000000000000000000000000000000'
+        });
+        assert.strictEqual(badShaUpload.statusCode, 400, 'SHA-256 mismatch must return 400');
+
+        const goodUpload = await simulateRequest('POST', '/plugin/multideploy/api/upload', {
+            fileId: 'pkg_orch_test',
+            chunkIndex: 0,
+            totalChunks: 1,
+            chunkData: pkgContent.toString('base64'),
+            expectedSha256: pkgSha256
+        });
+        assert.strictEqual(goodUpload.statusCode, 200);
+        assert.strictEqual(goodUpload.body.sha256, pkgSha256);
+
+        const uploadedFilePath = path.join(testDataDir, 'multideploy', 'files', 'pkg_orch_test');
+        assert.strictEqual(fs.existsSync(uploadedFilePath), true, 'Uploaded file must exist before deploy');
+
+        const orchNodeIds = [];
+        const sentCommandsByNode = {};
+        for (let i = 1; i <= 5; i++) {
+            const nid = `node//orch_${i}`;
+            orchNodeIds.push(nid);
+            testNodesDb[nid] = { _id: nid, name: `OrchPC-${i}`, meshid: 'mesh//test', os: 'Windows 10', tags: [] };
+            mockMeshServer.webserver.wsagents[nid] = {
+                dbNodeKey: nid,
+                remoteAddress: `10.0.0.${i}`,
+                node: testNodesDb[nid],
+                send: function (raw) {
+                    sentCommandsByNode[nid] = JSON.parse(raw);
+                }
+            };
+        }
+
+        const deployRes = await simulateRequest('POST', '/plugin/multideploy/api/deploy', {
+            fileId: 'pkg_orch_test',
+            fileName: 'setup.exe',
+            targets: orchNodeIds,
+            maxConcurrent: 2,
+            runAfter: true,
+            runArgs: '/S',
+            tag: 'Orch_v3_OK'
+        });
+        assert.strictEqual(deployRes.statusCode, 200);
+        const orchJobId = deployRes.body.jobId;
+        // Initially only 2 agents should be dispatched (maxConcurrent = 2)
+        assert.strictEqual(Object.keys(sentCommandsByNode).length, 2, 'Only 2 nodes must be dispatched initially with maxConcurrent=2');
+
+        // Simulate browser socket disconnect
+        tokenClient.ws.readyState = 3;
+
+        // Test wrong token on /report before completing
+        const firstDispatchedNid = Object.keys(sentCommandsByNode)[0];
+        const wrongTokenReport = await simulateRequest('POST', '/plugin/multideploy/report', {
+            job: orchJobId,
+            node: firstDispatchedNid,
+            token: 'wrong-token-123',
+            status: 'completed',
+            exitCode: 0
+        }, {}, { unauthenticated: true });
+        assert.strictEqual(wrongTokenReport.statusCode, 403, '/report with wrong token must return 403');
+
+        // Process all 5 nodes as they get dispatched
+        const completedOrchNodes = new Set();
+        while (completedOrchNodes.size < 5) {
+            const pendingNids = Object.keys(sentCommandsByNode).filter(n => !completedOrchNodes.has(n));
+            assert(pendingNids.length > 0, 'Expected next queued node to be dispatched');
+            for (const nid of pendingNids) {
+                const cmdStr = sentCommandsByNode[nid].cmds;
+                const tokMatch = cmdStr.match(/token=([a-f0-9]+)/);
+                assert(tokMatch, 'Download URL must contain node token');
+                const nodeToken = tokMatch[1];
+
+                // Agent downloads file via /dl
+                const dlRes = await simulateRequest('GET', '/plugin/multideploy/dl', null, {
+                    job: orchJobId, node: nid, token: nodeToken
+                }, { unauthenticated: true });
+                assert.strictEqual(dlRes.statusCode, 200);
+                assert.strictEqual(dlRes.body.toString('utf8'), pkgContent.toString('utf8'));
+
+                // Agent reports completion via /report
+                const repRes = await simulateRequest('POST', '/plugin/multideploy/report', {
+                    job: orchJobId, node: nid, token: nodeToken, status: 'completed', exitCode: 0
+                }, {}, { unauthenticated: true });
+                assert.strictEqual(repRes.statusCode, 200);
+                completedOrchNodes.add(nid);
+            }
+        }
+
+        // Verify all 5 nodes tagged in DB, history.json written, and file deleted
+        for (const nid of orchNodeIds) {
+            assert(testNodesDb[nid].tags.includes('Orch_v3_OK'), `Node ${nid} must have tag Orch_v3_OK`);
+        }
+        const histFile = path.join(testDataDir, 'multideploy', 'history.json');
+        assert.strictEqual(fs.existsSync(histFile), true, 'history.json must exist');
+        const histData = JSON.parse(fs.readFileSync(histFile, 'utf8'));
+        const finishedOrchJob = histData.find(j => j.jobId === orchJobId);
+        assert(finishedOrchJob && finishedOrchJob.status === 'completed', 'Job must be completed in history.json');
+        assert.strictEqual(fs.existsSync(uploadedFilePath), false, 'Uploaded file must be cleaned up after job completion');
+        console.log('✅ Server Orchestrator (SHA-256, maxConcurrent=2, DB tags, history.json, file cleanup) verified');
+
+        // 33. Gate 5 Offline Queue + Server Restart + hook_agentCoreIsStable
+        console.log('\n[Test 33] Testing Offline Queue (waitOfflineHours=24), active_jobs.json restart & hook_agentCoreIsStable...');
+        const offContent = Buffer.from('OFFLINE-QUEUE-PACKAGE');
+        await simulateRequest('POST', '/plugin/multideploy/api/upload', {
+            fileId: 'pkg_offline_test',
+            chunkIndex: 0,
+            totalChunks: 1,
+            chunkData: offContent.toString('base64')
+        });
+
+        testNodesDb['node//on_1'] = { _id: 'node//on_1', name: 'OnlinePC', meshid: 'mesh//test', os: 'Windows 10', tags: [] };
+        testNodesDb['node//off_2'] = { _id: 'node//off_2', name: 'OfflinePC', meshid: 'mesh//test', os: 'Windows 10', tags: [] };
+        let on1Cmd = null;
+        mockMeshServer.webserver.wsagents['node//on_1'] = {
+            dbNodeKey: 'node//on_1',
+            remoteAddress: '10.0.1.1',
+            node: testNodesDb['node//on_1'],
+            send: function (raw) { on1Cmd = JSON.parse(raw); }
+        };
+        delete mockMeshServer.webserver.wsagents['node//off_2'];
+
+        const offDeployRes = await simulateRequest('POST', '/plugin/multideploy/api/deploy', {
+            fileId: 'pkg_offline_test',
+            fileName: 'offline_app.exe',
+            targets: ['node//on_1', 'node//off_2'],
+            waitOfflineHours: 24,
+            tag: 'Offline_Delivered'
+        });
+        assert.strictEqual(offDeployRes.statusCode, 200);
+        const offJobId = offDeployRes.body.jobId;
+        assert.strictEqual(offDeployRes.body.job.nodes['node//off_2'].status, 'waiting_online');
+        assert(on1Cmd, 'Online node must be dispatched immediately');
+
+        // Complete online node
+        const on1Token = on1Cmd.cmds.match(/token=([a-f0-9]+)/)[1];
+        await simulateRequest('POST', '/plugin/multideploy/report', {
+            job: offJobId, node: 'node//on_1', token: on1Token, status: 'completed', exitCode: 0
+        }, {}, { unauthenticated: true });
+        assert(testNodesDb['node//on_1'].tags.includes('Offline_Delivered'));
+
+        // Verify active_jobs.json persists waiting job and file is NOT deleted yet
+        const activeJobsPath = path.join(testDataDir, 'multideploy', 'active_jobs.json');
+        const offFilePath = path.join(testDataDir, 'multideploy', 'files', 'pkg_offline_test');
+        assert.strictEqual(fs.existsSync(activeJobsPath), true, 'active_jobs.json must exist');
+        assert.strictEqual(fs.existsSync(offFilePath), true, 'Package file must remain while waiting_online node exists');
+        const savedActive = JSON.parse(fs.readFileSync(activeJobsPath, 'utf8'));
+        assert(savedActive[offJobId], 'Job must be persisted in active_jobs.json');
+
+        // Simulate MeshCentral server restart: create a brand new plugin instance on same datapath
+        const routes2 = { get: {}, post: {} };
+        const mockMeshServer2 = {
+            datapath: testDataDir,
+            db: mockMeshServer.db,
+            DispatchEvent: mockMeshServer.DispatchEvent,
+            webserver: { wsagents: {} }
+        };
+        const plugin2 = multideployFactory({ meshServer: mockMeshServer2 });
+        plugin2.hook_setupHttpHandlers({
+            app: {
+                get: (r, h) => { routes2.get[r] = h; },
+                post: (r, h) => { routes2.post[r] = h; }
+            }
+        });
+
+        // Now node//off_2 comes online and fires hook_agentCoreIsStable
+        let off2Cmd = null;
+        mockMeshServer2.webserver.wsagents['node//off_2'] = {
+            dbNodeKey: 'node//off_2',
+            remoteAddress: '10.0.1.2',
+            node: testNodesDb['node//off_2'],
+            send: function (raw) { off2Cmd = JSON.parse(raw); }
+        };
+        plugin2.hook_agentCoreIsStable({ dbNodeKey: 'node//off_2' });
+        assert(off2Cmd, 'hook_agentCoreIsStable must automatically dispatch waiting job to node//off_2');
+
+        const off2Token = off2Cmd.cmds.match(/token=([a-f0-9]+)/)[1];
+        // Simulate agent downloading from plugin2 and reporting to plugin2
+        await new Promise((resolve) => {
+            const dlHandler = routes2.get['/plugin/multideploy/dl'];
+            const chunks = [];
+            dlHandler({
+                headers: {}, params: {}, query: { job: offJobId, node: 'node//off_2', token: off2Token }
+            }, {
+                status: () => ({ send: resolve }),
+                writeHead: () => {},
+                write: (c) => chunks.push(c),
+                end: (c) => { if (c) chunks.push(c); resolve(); },
+                on: () => {}, once: () => {}, emit: () => {}
+            });
+        });
+
+        await new Promise((resolve) => {
+            const repHandler = routes2.post['/plugin/multideploy/report'];
+            const body = JSON.stringify({ job: offJobId, node: 'node//off_2', token: off2Token, status: 'completed', exitCode: 0 });
+            repHandler({
+                headers: {}, params: {}, query: {},
+                on: (ev, cb) => { if (ev === 'data') cb(Buffer.from(body)); if (ev === 'end') cb(); }
+            }, {
+                status: () => ({ json: resolve }),
+                json: resolve
+            });
+        });
+
+        assert(testNodesDb['node//off_2'].tags.includes('Offline_Delivered'), 'Offline node must receive tag after delivery');
+        assert.strictEqual(fs.existsSync(offFilePath), false, 'Package file must be cleaned up after offline node completes');
+        const activeAfter = JSON.parse(fs.readFileSync(activeJobsPath, 'utf8'));
+        assert.strictEqual(activeAfter[offJobId], undefined, 'Completed job must be removed from active_jobs.json');
+        console.log('✅ Offline Queue, active_jobs.json persistence & hook_agentCoreIsStable verified');
+
+        console.log('\n🎉 ALL 33 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {

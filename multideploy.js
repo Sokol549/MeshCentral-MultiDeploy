@@ -21,6 +21,7 @@ module.exports = function (parent) {
     var pluginStorageDir = path.join(dataPath, 'multideploy');
     var filesStorageDir = path.join(pluginStorageDir, 'files');
     var historyFile = path.join(pluginStorageDir, 'history.json');
+    var activeJobsFile = path.join(pluginStorageDir, 'active_jobs.json');
     var settingsFile = path.join(pluginStorageDir, 'settings.json');
     var scriptsFile = path.join(pluginStorageDir, 'scripts.json');
 
@@ -64,6 +65,161 @@ module.exports = function (parent) {
     var activeJobs = {};
     var jobHistory = [];
     var routeRegistrationAttempts = 0;
+    var apiTokens = {};
+    var connectedClients = [];
+    var FILE_TTL_MS = 24 * 60 * 60 * 1000;
+
+    function isValidFileId(fileId) {
+        return typeof fileId === 'string' && /^[a-zA-Z0-9_-]+$/.test(fileId);
+    }
+
+    function issueApiToken(user) {
+        var userid = (user && (user._id || user.name || user.id)) ? String(user._id || user.name || user.id) : 'admin';
+        for (var existing in apiTokens) {
+            if (apiTokens[existing] && apiTokens[existing].userid === userid) {
+                return existing;
+            }
+        }
+        var token = crypto.randomBytes(32).toString('hex');
+        apiTokens[token] = { userid: userid, createdAt: Date.now() };
+        return token;
+    }
+
+    function isValidApiToken(token) {
+        return typeof token === 'string' && token.length >= 32 && Object.prototype.hasOwnProperty.call(apiTokens, token);
+    }
+
+    function requireAdminAuth(req, res, next) {
+        if (req && req.session && req.session.userid) {
+            return next();
+        }
+        var headerToken = (req && req.headers) ? (req.headers['x-multideploy-token'] || '') : '';
+        if (!headerToken && req && req.headers && typeof req.headers.authorization === 'string') {
+            if (req.headers.authorization.indexOf('Bearer ') === 0) {
+                headerToken = req.headers.authorization.slice(7).trim();
+            }
+        }
+        var queryToken = (req && req.query && req.query.apiToken) ? String(req.query.apiToken) : '';
+        if (isValidApiToken(headerToken) || isValidApiToken(queryToken)) {
+            return next();
+        }
+        return res.status(401).json({ ok: false, error: 'Unauthorized: authentication required' });
+    }
+
+    function withAdminAuth(handler) {
+        return function (req, res) {
+            return requireAdminAuth(req, res, function () {
+                return handler(req, res);
+            });
+        };
+    }
+
+    function registerConnectedClient(client) {
+        if (!client) return;
+        if (connectedClients.indexOf(client) === -1) {
+            connectedClients.push(client);
+        }
+    }
+
+    function sanitizeJobForClient(job) {
+        if (!job) return null;
+        var copy = JSON.parse(JSON.stringify(job));
+        if (copy.nodes) {
+            for (var nid in copy.nodes) {
+                if (copy.nodes[nid]) delete copy.nodes[nid].token;
+            }
+        }
+        return copy;
+    }
+
+    function broadcastToAdmins(payload) {
+        if (!connectedClients.length) return;
+        var alive = [];
+        for (var i = 0; i < connectedClients.length; i++) {
+            var cl = connectedClients[i];
+            if (!cl) continue;
+            if (cl.ws && typeof cl.ws.readyState === 'number' && cl.ws.readyState > 1) continue;
+            try {
+                sendToClient(cl, payload);
+                alive.push(cl);
+            } catch (e) {
+                // Drop disconnected client
+            }
+        }
+        connectedClients = alive;
+    }
+
+    function saveActiveJobs() {
+        try {
+            if (!fs.existsSync(pluginStorageDir)) fs.mkdirSync(pluginStorageDir, { recursive: true });
+            var tmpFile = activeJobsFile + '.tmp';
+            fs.writeFileSync(tmpFile, JSON.stringify(activeJobs, null, 2), 'utf8');
+            fs.renameSync(tmpFile, activeJobsFile);
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to save active_jobs.json:', e.message);
+        }
+    }
+
+    function cleanupJobFileIfUnused(fileId) {
+        if (!isValidFileId(fileId)) return;
+        for (var jid in activeJobs) {
+            if (activeJobs[jid] && activeJobs[jid].fileId === fileId) {
+                return; // Still referenced by an active/waiting job
+            }
+        }
+        try {
+            var fp = path.join(filesStorageDir, fileId);
+            if (fs.existsSync(fp)) fs.unlinkSync(fp);
+        } catch (e) {
+            console.log('[MultiDeploy] File cleanup error:', e.message);
+        }
+    }
+
+    function cleanupExpiredFiles() {
+        try {
+            if (!fs.existsSync(filesStorageDir)) return;
+            var now = Date.now();
+            var files = fs.readdirSync(filesStorageDir);
+            for (var i = 0; i < files.length; i++) {
+                var f = files[i];
+                if (!isValidFileId(f)) continue;
+                var inUse = false;
+                for (var jid in activeJobs) {
+                    if (activeJobs[jid] && activeJobs[jid].fileId === f) { inUse = true; break; }
+                }
+                if (inUse) continue;
+                var fp = path.join(filesStorageDir, f);
+                var st = fs.statSync(fp);
+                if (now - st.mtimeMs > FILE_TTL_MS) {
+                    fs.unlinkSync(fp);
+                }
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    function loadActiveJobs() {
+        try {
+            if (fs.existsSync(activeJobsFile)) {
+                var parsed = JSON.parse(fs.readFileSync(activeJobsFile, 'utf8'));
+                if (parsed && typeof parsed === 'object') {
+                    activeJobs = parsed;
+                    for (var jid in activeJobs) {
+                        var job = activeJobs[jid];
+                        if (!job || !job.nodes) continue;
+                        job.activeTransfers = 0;
+                        for (var nid in job.nodes) {
+                            var n = job.nodes[nid];
+                            if (n.status === 'downloading' || n.status === 'running' || n.status === 'probing' || n.status === 'verifying') {
+                                n.status = (job.waitOfflineHours > 0 && !getAgent(nid)) ? 'waiting_online' : 'queued';
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to load active_jobs.json:', e.message);
+        }
+    }
 
     // Ensure storage directories exist
     try {
@@ -72,6 +228,7 @@ module.exports = function (parent) {
         if (fs.existsSync(historyFile)) {
             jobHistory = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
         }
+        loadActiveJobs();
     } catch (e) {
         console.log('[MultiDeploy] Init error:', e.message);
     }
@@ -211,6 +368,19 @@ module.exports = function (parent) {
         if (obj.meshServer && typeof obj.meshServer.updateMeshCore === 'function') {
             obj.meshServer.updateMeshCore();
         }
+        resumeActiveJobsOnStartup();
+    };
+
+    // Hook called by MeshCentral when an agent connects and its core is stable
+    obj.hook_agentCoreIsStable = function (agentOrNodeId) {
+        var nodeId = null;
+        if (typeof agentOrNodeId === 'string') {
+            nodeId = agentOrNodeId;
+        } else if (agentOrNodeId && typeof agentOrNodeId === 'object') {
+            nodeId = agentOrNodeId.dbNodeKey || agentOrNodeId.nodeid || agentOrNodeId.nodeId || (agentOrNodeId.node && agentOrNodeId.node._id) || agentOrNodeId._id || null;
+        }
+        if (!nodeId) return;
+        processWaitingOnlineForNode(nodeId);
     };
 
     // Express HTTP hook
@@ -253,23 +423,41 @@ module.exports = function (parent) {
         }
     }
 
-    setTimeout(ensureRoutesRegistered, 1000);
+    var _routeInitTimer = setTimeout(ensureRoutesRegistered, 1000);
+    if (_routeInitTimer && typeof _routeInitTimer.unref === 'function') _routeInitTimer.unref();
 
-    // Watchdog timer to catch timeouts (runs every 10 seconds)
-    setInterval(function () {
+    // Watchdog timer to catch timeouts, check waiting_online nodes, and clean expired files (runs every 10 seconds)
+    var _watchdogTimer = setInterval(function () {
         var now = Date.now();
         var updated = false;
         for (var jobId in activeJobs) {
             var job = activeJobs[jobId];
-            if (job.status !== 'in_progress') continue;
+            if (!job || job.status !== 'in_progress') continue;
 
             var allDone = true;
+            var needSchedule = false;
             for (var nodeId in job.nodes) {
                 var node = job.nodes[nodeId];
-                if (node.status === 'queued' || node.status === 'downloading') {
+                if (node.status === 'waiting_online') {
+                    if (job.offlineDeadline && now > job.offlineDeadline) {
+                        node.status = 'failed';
+                        node.error = 'Таймаут ожидания выхода в сеть (' + job.waitOfflineHours + ' ч)';
+                        updated = true;
+                    } else if (getAgent(nodeId)) {
+                        node.status = 'queued';
+                        node.stageText = 'В сети — запуск доставки';
+                        node.lastActivity = now;
+                        updated = true;
+                        needSchedule = true;
+                        allDone = false;
+                    } else {
+                        allDone = false;
+                    }
+                } else if (node.status === 'queued' || node.status === 'downloading' || node.status === 'running' || node.status === 'probing' || node.status === 'verifying') {
                     if (now - (node.lastActivity || job.startTime) > 10 * 60 * 1000) {
                         node.status = 'failed';
                         node.error = 'Превышено время ожидания (таймаут 10 минут)';
+                        job.activeTransfers = Math.max(0, (job.activeTransfers || 1) - 1);
                         updated = true;
                     } else {
                         allDone = false;
@@ -277,15 +465,20 @@ module.exports = function (parent) {
                 }
             }
 
-            if (allDone) {
+            if (needSchedule) {
+                scheduleServerJob(job);
+            } else if (allDone) {
                 finalizeJob(job);
                 updated = true;
             }
         }
-        if (updated) saveHistory();
+        if (updated) saveActiveJobs();
+        cleanupExpiredFiles();
     }, 10000);
+    if (_watchdogTimer && typeof _watchdogTimer.unref === 'function') _watchdogTimer.unref();
 
     function finalizeJob(job) {
+        if (!job) return;
         job.endTime = Date.now();
         var successCount = 0;
         var failCount = 0;
@@ -295,10 +488,16 @@ module.exports = function (parent) {
         }
         job.successCount = successCount;
         job.failCount = failCount;
-        job.status = failCount === 0 ? 'completed' : (successCount === 0 ? 'failed' : 'partial');
+        if (job.status !== 'cancelled') {
+            job.status = failCount === 0 ? 'completed' : (successCount === 0 ? 'failed' : 'partial');
+        }
 
-        jobHistory.unshift(JSON.parse(JSON.stringify(job)));
+        delete activeJobs[job.jobId];
+        jobHistory.unshift(sanitizeJobForClient(job));
+        saveActiveJobs();
         saveHistory();
+        cleanupJobFileIfUnused(job.fileId);
+        broadcastToAdmins({ event: 'jobCompleted', job: sanitizeJobForClient(job) });
     }
 
     // Helper: get agent connection
@@ -336,7 +535,7 @@ module.exports = function (parent) {
         console.log('[MultiDeploy] HTTP API routes registered.');
 
         // 1. Get nodes & meshes list from server database
-        app.get('/plugin/multideploy/api/nodes', function (req, res) {
+        app.get('/plugin/multideploy/api/nodes', withAdminAuth(function (req, res) {
             try {
                 var wsagents = (obj.meshServer.webserver && obj.meshServer.webserver.wsagents)
                     ? obj.meshServer.webserver.wsagents
@@ -405,26 +604,31 @@ module.exports = function (parent) {
                 console.log('[MultiDeploy] /api/nodes error:', e.message);
                 res.json({ meshes: [], nodes: [] });
             }
-        });
+        }));
 
-        // 2. Upload file to server
-        app.post('/plugin/multideploy/api/upload', function (req, res) {
+        // 2. Upload file to server (with fileId validation & optional SHA-256 check)
+        app.post('/plugin/multideploy/api/upload', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (chunk) { body += chunk; });
             req.on('end', function () {
                 try {
-                    var data = JSON.parse(body);
-                    var fileId = data.fileId || ('file_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex'));
+                    var data = JSON.parse(body || '{}');
+                    var fileId = data.fileId ? String(data.fileId) : ('file_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex'));
+                    if (!isValidFileId(fileId)) {
+                        return res.status(400).json({ ok: false, error: 'Некорректный fileId (допустимы только буквы, цифры, _ и -)' });
+                    }
                     var filePath = path.join(filesStorageDir, fileId);
+                    var chunkIndex = (typeof data.chunkIndex === 'number') ? data.chunkIndex : 0;
+                    var totalChunks = (typeof data.totalChunks === 'number') ? data.totalChunks : 1;
 
-                    var buffer = Buffer.from(data.chunkData, 'base64');
-                    if (data.chunkIndex === 0) {
+                    var buffer = Buffer.from(data.chunkData || '', 'base64');
+                    if (chunkIndex === 0) {
                         fs.writeFileSync(filePath, buffer);
                     } else {
                         fs.appendFileSync(filePath, buffer);
                     }
 
-                    var isLast = (data.chunkIndex + 1 >= data.totalChunks);
+                    var isLast = (chunkIndex + 1 >= totalChunks);
                     var sha256 = '';
                     var totalSize = 0;
 
@@ -432,13 +636,18 @@ module.exports = function (parent) {
                         var fileBytes = fs.readFileSync(filePath);
                         totalSize = fileBytes.length;
                         sha256 = crypto.createHash('sha256').update(fileBytes).digest('hex');
+                        var expectedSha = (data.expectedSha256 || data.sha256 || '').toLowerCase().trim();
+                        if (expectedSha && expectedSha !== sha256) {
+                            try { fs.unlinkSync(filePath); } catch (ue) {}
+                            return res.status(400).json({ ok: false, error: 'Ошибка целостности SHA-256: файл повреждён при передаче' });
+                        }
                     }
 
                     res.json({
                         ok: true,
                         fileId: fileId,
-                        chunkIndex: data.chunkIndex,
-                        totalChunks: data.totalChunks,
+                        chunkIndex: chunkIndex,
+                        totalChunks: totalChunks,
                         completed: isLast,
                         size: totalSize,
                         sha256: sha256
@@ -447,85 +656,28 @@ module.exports = function (parent) {
                     res.status(500).json({ error: 'Upload failed: ' + e.message });
                 }
             });
-        });
+        }));
 
-        // 3. Start a deployment job
-        app.post('/plugin/multideploy/api/deploy', function (req, res) {
+        // 3. Start a deployment job (Server-side Orchestrator)
+        app.post('/plugin/multideploy/api/deploy', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (chunk) { body += chunk; });
             req.on('end', function () {
                 try {
-                    var params = JSON.parse(body);
-                    var fileId = params.fileId;
-                    var fileName = params.fileName;
-                    var filePath = path.join(filesStorageDir, fileId);
-
-                    if (!fs.existsSync(filePath)) {
-                        return res.status(400).json({ error: 'Файл не найден на сервере' });
+                    var params = JSON.parse(body || '{}');
+                    var result = createAndStartServerJob(params, getServerUrl(req));
+                    if (!result.ok) {
+                        return res.status(result.statusCode || 400).json({ ok: false, error: result.error });
                     }
-
-                    var fileStat = fs.statSync(filePath);
-                    var fileSize = fileStat.size;
-                    var targetNodeIds = params.targets || [];
-
-                    if (targetNodeIds.length === 0) {
-                        return res.status(400).json({ error: 'Не выбраны целевые компьютеры' });
-                    }
-
-                    var jobId = 'job_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
-                    var serverUrl = getServerUrl(req);
-
-                    var job = {
-                        jobId: jobId,
-                        fileId: fileId,
-                        fileName: fileName,
-                        fileSize: fileSize,
-                        destPath: params.destPath || '',
-                        runAfter: !!params.runAfter,
-                        runArgs: params.runArgs || '',
-                        runAsUser: params.runAsUser ? 1 : 0,
-                        overwrite: params.overwrite !== false,
-                        startTime: Date.now(),
-                        endTime: null,
-                        status: 'in_progress',
-                        totalCount: targetNodeIds.length,
-                        successCount: 0,
-                        failCount: 0,
-                        nodes: {}
-                    };
-
-                    targetNodeIds.forEach(function (nodeId) {
-                        var nodeToken = crypto.randomBytes(16).toString('hex');
-                        job.nodes[nodeId] = {
-                            nodeId: nodeId,
-                            name: params.nodeNames ? (params.nodeNames[nodeId] || nodeId) : nodeId,
-                            os: params.nodeOS ? (params.nodeOS[nodeId] || 'Unknown') : 'Unknown',
-                            token: nodeToken,
-                            status: 'queued',
-                            progress: 0,
-                            bytesTransferred: 0,
-                            speed: 0,
-                            exitCode: null,
-                            error: null,
-                            lastActivity: Date.now()
-                        };
-                    });
-
-                    activeJobs[jobId] = job;
-
-                    targetNodeIds.forEach(function (nodeId) {
-                        dispatchNodeDeploy(job, nodeId, serverUrl);
-                    });
-
-                    res.json({ ok: true, jobId: jobId, total: targetNodeIds.length });
+                    res.json({ ok: true, jobId: result.job.jobId, total: result.job.totalCount, job: sanitizeJobForClient(result.job) });
                 } catch (e) {
-                    res.status(500).json({ error: 'Deploy error: ' + e.message });
+                    res.status(500).json({ ok: false, error: 'Deploy error: ' + e.message });
                 }
             });
-        });
+        }));
 
         // 4. Get active job status
-        app.get('/plugin/multideploy/api/job/:jobId', function (req, res) {
+        app.get('/plugin/multideploy/api/job/:jobId', withAdminAuth(function (req, res) {
             var jobId = req.params.jobId;
             var job = activeJobs[jobId];
             if (!job) {
@@ -536,40 +688,42 @@ module.exports = function (parent) {
                 }
                 return res.status(404).json({ error: 'Задание не найдено' });
             }
-            res.json(job);
-        });
+            res.json(sanitizeJobForClient(job));
+        }));
 
         // 5. Get list of all jobs
-        app.get('/plugin/multideploy/api/jobs', function (req, res) {
+        app.get('/plugin/multideploy/api/jobs', withAdminAuth(function (req, res) {
             var list = [];
             for (var j in activeJobs) {
-                list.push(activeJobs[j]);
+                list.push(sanitizeJobForClient(activeJobs[j]));
             }
             jobHistory.forEach(function (h) {
                 if (!activeJobs[h.jobId]) list.push(h);
             });
             list.sort(function (a, b) { return b.startTime - a.startTime; });
             res.json(list.slice(0, 50));
-        });
+        }));
 
         // 6. Cancel a job
-        app.post('/plugin/multideploy/api/cancel/:jobId', function (req, res) {
+        app.post('/plugin/multideploy/api/cancel/:jobId', withAdminAuth(function (req, res) {
             var jobId = req.params.jobId;
             var job = activeJobs[jobId];
             if (!job) return res.status(404).json({ error: 'Задание не найдено' });
 
+            job.status = 'cancelled';
             for (var n in job.nodes) {
-                if (job.nodes[n].status === 'queued' || job.nodes[n].status === 'downloading') {
+                var st = job.nodes[n].status;
+                if (st === 'queued' || st === 'downloading' || st === 'running' || st === 'waiting_online' || st === 'probing' || st === 'verifying') {
                     job.nodes[n].status = 'failed';
                     job.nodes[n].error = 'Отменено пользователем';
                 }
             }
             finalizeJob(job);
             res.json({ ok: true });
-        });
+        }));
 
         // 7. Retry failed nodes
-        app.post('/plugin/multideploy/api/retry/:jobId', function (req, res) {
+        app.post('/plugin/multideploy/api/retry/:jobId', withAdminAuth(function (req, res) {
             var jobId = req.params.jobId;
             var job = activeJobs[jobId];
             if (!job) {
@@ -583,27 +737,44 @@ module.exports = function (parent) {
             }
             if (!job) return res.status(404).json({ error: 'Задание не найдено' });
 
-            var serverUrl = getServerUrl(req);
+            job.serverUrl = job.serverUrl || getServerUrl(req);
             job.status = 'in_progress';
+            job.activeTransfers = 0;
             var retriedCount = 0;
 
             for (var nodeId in job.nodes) {
                 var node = job.nodes[nodeId];
                 if (node.status === 'failed') {
-                    node.status = 'queued';
-                    node.progress = 0;
-                    node.bytesTransferred = 0;
-                    node.error = null;
-                    node.exitCode = null;
-                    node.lastActivity = Date.now();
-                    node.token = crypto.randomBytes(16).toString('hex');
-                    dispatchNodeDeploy(job, nodeId, serverUrl);
-                    retriedCount++;
+                    node.status = getAgent(nodeId) ? 'queued' : (job.waitOfflineHours > 0 ? 'waiting_online' : 'failed');
+                    if (node.status !== 'failed') {
+                        node.progress = 0;
+                        node.bytesTransferred = 0;
+                        node.error = null;
+                        node.exitCode = null;
+                        node.lastActivity = Date.now();
+                        node.token = crypto.randomBytes(16).toString('hex');
+                        retriedCount++;
+                    }
                 }
             }
 
+            saveActiveJobs();
+            scheduleServerJob(job);
             res.json({ ok: true, retriedCount: retriedCount });
-        });
+        }));
+
+        // 7b. Resume paused Canary job
+        app.post('/plugin/multideploy/api/resume-canary/:jobId', withAdminAuth(function (req, res) {
+            var jobId = req.params.jobId;
+            var job = activeJobs[jobId];
+            if (!job) return res.status(404).json({ ok: false, error: 'Задание не найдено' });
+            if (job.status !== 'paused_canary') return res.status(400).json({ ok: false, error: 'Задание не в статусе paused_canary' });
+            job.canaryPhase = 'passed';
+            job.status = 'in_progress';
+            saveActiveJobs();
+            scheduleServerJob(job);
+            res.json({ ok: true });
+        }));
 
         // 8. Agent download endpoint
         app.get('/plugin/multideploy/dl', function (req, res) {
@@ -613,9 +784,10 @@ module.exports = function (parent) {
 
             var job = activeJobs[jobId];
             if (!job) return res.status(404).send('Job not found');
+            if (!isValidFileId(job.fileId)) return res.status(400).send('Invalid fileId');
 
             var node = job.nodes[nodeId];
-            if (!node || node.token !== token) return res.status(403).send('Invalid token');
+            if (!node || !token || node.token !== token) return res.status(403).send('Invalid token');
 
             var filePath = path.join(filesStorageDir, job.fileId);
             if (!fs.existsSync(filePath)) return res.status(404).send('File missing');
@@ -666,38 +838,27 @@ module.exports = function (parent) {
             readStream.pipe(res);
         });
 
-        // 9. Agent completion report endpoint
+        // 9. Agent completion report endpoint (requires valid node.token)
         app.post('/plugin/multideploy/report', function (req, res) {
             var body = '';
             req.on('data', function (c) { body += c; });
             req.on('end', function () {
                 try {
-                    var report = JSON.parse(body);
+                    var report = JSON.parse(body || '{}');
                     var job = activeJobs[report.job];
-                    if (job && job.nodes && job.nodes[report.node]) {
-                        var node = job.nodes[report.node];
-                        node.status = report.status;
-                        node.exitCode = report.exitCode !== undefined ? report.exitCode : null;
-                        node.error = report.error || null;
-                        node.lastActivity = Date.now();
-                        if (report.status === 'completed') {
-                            node.progress = 100;
-                        }
-
-                        var allDone = true;
-                        for (var n in job.nodes) {
-                            if (job.nodes[n].status === 'queued' || job.nodes[n].status === 'downloading') {
-                                allDone = false;
-                                break;
-                            }
-                        }
-                        if (allDone) {
-                            finalizeJob(job);
-                        }
+                    if (!job) {
+                        return res.status(404).json({ ok: false, error: 'Job not found' });
                     }
-                    res.json({ ok: true });
+                    var node = job.nodes && job.nodes[report.node];
+                    if (!node || !report.token || report.token !== node.token) {
+                        return res.status(403).json({ ok: false, error: 'Invalid or missing node token' });
+                    }
+
+                    handleServerNodeReport(job, node, report, function () {
+                        res.json({ ok: true });
+                    });
                 } catch (e) {
-                    res.status(500).json({ error: e.message });
+                    res.status(500).json({ ok: false, error: e.message });
                 }
             });
         });
@@ -709,12 +870,12 @@ module.exports = function (parent) {
         }
 
         // 10. Get plugin settings (including AI Agent settings)
-        app.get('/plugin/multideploy/api/settings', function (req, res) {
+        app.get('/plugin/multideploy/api/settings', withAdminAuth(function (req, res) {
             res.json({ ok: true, settings: getSafeSettings() });
-        });
+        }));
 
         // 11. Save plugin settings
-        app.post('/plugin/multideploy/api/settings', function (req, res) {
+        app.post('/plugin/multideploy/api/settings', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (c) { body += c; });
             req.on('end', function () {
@@ -732,10 +893,10 @@ module.exports = function (parent) {
                     res.status(500).json({ error: e.message });
                 }
             });
-        });
+        }));
 
         // 12. AI Chat completion proxy (handles CORS, TLS and timeouts)
-        app.post('/plugin/multideploy/api/ai-chat', function (req, res) {
+        app.post('/plugin/multideploy/api/ai-chat', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (c) { body += c; });
             req.on('end', function () {
@@ -803,10 +964,10 @@ module.exports = function (parent) {
                     res.status(500).json({ ok: false, error: 'Внутренняя ошибка запроса к ИИ: ' + e.message });
                 }
             });
-        });
+        }));
 
         // 13. Test AI connection
-        app.post('/plugin/multideploy/api/ai-test', function (req, res) {
+        app.post('/plugin/multideploy/api/ai-test', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (c) { body += c; });
             req.on('end', function () {
@@ -875,10 +1036,10 @@ module.exports = function (parent) {
                     res.json({ ok: false, error: e.message });
                 }
             });
-        });
+        }));
 
         // 14. Add tag to node in MeshCentral database
-        app.post('/plugin/multideploy/api/add-tag', function (req, res) {
+        app.post('/plugin/multideploy/api/add-tag', withAdminAuth(function (req, res) {
             var body = '';
             req.on('data', function (c) { body += c; });
             req.on('end', function () {
@@ -892,8 +1053,259 @@ module.exports = function (parent) {
                     res.status(500).json({ ok: false, error: e.message });
                 }
             });
-        });
+        }));
         return true;
+    }
+
+    function validateZipEntryPointServer(entryPoint) {
+        var ep = String(entryPoint || '').trim().replace(/\\/g, '/');
+        if (!ep || ep.indexOf('..') !== -1 || ep.indexOf(':') !== -1 || ep.charAt(0) === '/' || /[\x00-\x1f"';|&<>`$]/.test(ep)) {
+            return { ok: false, error: 'Небезопасный путь entryPoint внутри ZIP' };
+        }
+        if (!/\.(exe|msi|ps1|bat|cmd)$/i.test(ep)) {
+            return { ok: false, error: 'Неподдерживаемое расширение entryPoint (допустимы .exe, .msi, .ps1, .bat, .cmd)' };
+        }
+        return { ok: true, entryPoint: ep };
+    }
+
+    function createAndStartServerJob(params, serverUrl) {
+        var fileId = params.fileId;
+        if (!isValidFileId(fileId)) {
+            return { ok: false, statusCode: 400, error: 'Некорректный fileId' };
+        }
+        var fileName = String(params.fileName || 'package.bin');
+        var filePath = path.join(filesStorageDir, fileId);
+        if (!fs.existsSync(filePath)) {
+            return { ok: false, statusCode: 400, error: 'Файл не найден на сервере' };
+        }
+
+        if (params.isZip || /\.zip$/i.test(fileName)) {
+            var epCheck = validateZipEntryPointServer(params.entryPoint);
+            if (!epCheck.ok) {
+                return { ok: false, statusCode: 400, error: epCheck.error };
+            }
+        }
+
+        var fileStat = fs.statSync(filePath);
+        var fileSize = fileStat.size;
+        var targetNodeIds = Array.isArray(params.targets) ? params.targets : [];
+        if (targetNodeIds.length === 0) {
+            return { ok: false, statusCode: 400, error: 'Не выбраны целевые компьютеры' };
+        }
+
+        var waitOfflineHours = Math.max(0, parseInt(params.waitOfflineHours, 10) || 0);
+        var canaryCount = Math.max(0, Math.min(3, parseInt(params.canaryCount, 10) || 0));
+        var canaryPhase = (canaryCount > 0 && targetNodeIds.length > canaryCount) ? 'running' : null;
+        var jobId = 'job_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
+
+        var job = {
+            jobId: jobId,
+            fileId: fileId,
+            fileName: fileName,
+            fileSize: fileSize,
+            mode: params.mode === 'script' ? 'script' : 'install',
+            destPath: params.destPath || '',
+            runAfter: params.runAfter !== undefined ? !!params.runAfter : true,
+            runArgs: params.runArgs || '',
+            runAsUser: params.runAsUser ? 1 : 0,
+            overwrite: params.overwrite !== false,
+            expectedName: params.expectedName || '',
+            expectedVersion: params.expectedVersion || '',
+            expectedFile: params.expectedFile || '',
+            expectedOutput: params.expectedOutput || '',
+            failOnStderr: !!params.failOnStderr,
+            scriptTimeout: parseInt(params.scriptTimeout, 10) || 120,
+            upgradeMode: !!params.upgradeMode,
+            autoClean: params.autoClean !== false,
+            isZip: !!(params.isZip || /\.zip$/i.test(fileName)),
+            entryPoint: params.entryPoint || '',
+            preflight: !!params.preflight,
+            blockingProcesses: params.blockingProcesses || '',
+            blockingAction: params.blockingAction || 'skip',
+            tag: String(params.tag || '').trim(),
+            useAi: params.useAi !== false,
+            maxRetries: Math.max(0, Math.min(5, parseInt(params.maxRetries, 10) || 2)),
+            maxConcurrent: Math.max(1, Math.min(20, parseInt(params.maxConcurrent, 10) || 3)),
+            activeTransfers: 0,
+            waitOfflineHours: waitOfflineHours,
+            offlineDeadline: waitOfflineHours > 0 ? (Date.now() + waitOfflineHours * 3600 * 1000) : 0,
+            canaryCount: canaryCount,
+            canaryPhase: canaryPhase,
+            canaryNodeIds: canaryPhase ? targetNodeIds.slice(0, canaryCount) : [],
+            serverUrl: params.serverUrl || serverUrl || 'http://127.0.0.1',
+            startTime: Date.now(),
+            endTime: null,
+            status: 'in_progress',
+            totalCount: targetNodeIds.length,
+            successCount: 0,
+            failCount: 0,
+            nodes: {}
+        };
+
+        targetNodeIds.forEach(function (nodeId) {
+            var agent = getAgent(nodeId);
+            var isOnline = !!agent;
+            var initialStatus = isOnline ? 'queued' : (waitOfflineHours > 0 ? 'waiting_online' : 'failed');
+            job.nodes[nodeId] = {
+                nodeId: nodeId,
+                name: (params.nodeNames && params.nodeNames[nodeId]) || (agent && agent.node && agent.node.name) || nodeId,
+                os: (params.nodeOS && params.nodeOS[nodeId]) || (agent && agent.node && agent.node.os) || 'Unknown',
+                ip: (params.nodeIPs && params.nodeIPs[nodeId]) || (agent && agent.remoteAddress) || '',
+                token: crypto.randomBytes(16).toString('hex'),
+                status: initialStatus,
+                stageText: initialStatus === 'waiting_online' ? 'Ожидание выхода в сеть' : (initialStatus === 'failed' ? 'Компьютер не в сети' : 'В очереди'),
+                progress: 0,
+                bytesTransferred: 0,
+                speed: 0,
+                attempts: 1,
+                exitCode: null,
+                error: initialStatus === 'failed' ? 'Компьютер не в сети (агент отключен)' : null,
+                tagAdded: false,
+                lastActivity: Date.now()
+            };
+        });
+
+        activeJobs[jobId] = job;
+        saveActiveJobs();
+        scheduleServerJob(job);
+        broadcastToAdmins({ event: 'jobProgress', job: sanitizeJobForClient(job) });
+        return { ok: true, job: job };
+    }
+
+    function scheduleServerJob(job) {
+        if (!job || job.status === 'cancelled' || job.status === 'paused_canary') return;
+
+        while ((job.activeTransfers || 0) < (job.maxConcurrent || 3)) {
+            var candidateIds = (job.canaryPhase === 'running' && Array.isArray(job.canaryNodeIds))
+                ? job.canaryNodeIds
+                : Object.keys(job.nodes);
+            var nextNodeId = null;
+            for (var ci = 0; ci < candidateIds.length; ci++) {
+                var id = candidateIds[ci];
+                if (job.nodes[id] && job.nodes[id].status === 'queued') {
+                    nextNodeId = id;
+                    break;
+                }
+            }
+            if (!nextNodeId) break;
+
+            var nodeEntry = job.nodes[nextNodeId];
+            if (!getAgent(nextNodeId)) {
+                if (job.waitOfflineHours > 0) {
+                    nodeEntry.status = 'waiting_online';
+                    nodeEntry.stageText = 'Ожидание выхода в сеть';
+                } else {
+                    nodeEntry.status = 'failed';
+                    nodeEntry.error = 'Компьютер не в сети (агент отключен)';
+                }
+                continue;
+            }
+
+            job.activeTransfers = (job.activeTransfers || 0) + 1;
+            nodeEntry.status = 'downloading';
+            nodeEntry.stageText = 'Отправка команды агенту';
+            nodeEntry.lastActivity = Date.now();
+            dispatchNodeDeploy(job, nextNodeId, job.serverUrl);
+        }
+
+        if (job.canaryPhase === 'running' && (job.activeTransfers || 0) === 0) {
+            var canaryPending = false;
+            var canarySucceeded = 0;
+            for (var k = 0; k < job.canaryNodeIds.length; k++) {
+                var cn = job.nodes[job.canaryNodeIds[k]];
+                if (!cn) continue;
+                if (cn.status === 'queued' || cn.status === 'downloading' || cn.status === 'running' || cn.status === 'probing' || cn.status === 'verifying') {
+                    canaryPending = true;
+                    break;
+                }
+                if (cn.status === 'completed') canarySucceeded++;
+            }
+            if (!canaryPending) {
+                if (canarySucceeded > 0) {
+                    job.canaryPhase = 'passed';
+                    saveActiveJobs();
+                    return scheduleServerJob(job);
+                } else {
+                    job.canaryPhase = 'paused';
+                    job.status = 'paused_canary';
+                    saveActiveJobs();
+                    broadcastToAdmins({ event: 'jobProgress', job: sanitizeJobForClient(job) });
+                    return;
+                }
+            }
+        }
+
+        saveActiveJobs();
+        checkJobDone(job);
+    }
+
+    function handleServerNodeReport(job, node, report, doneCb) {
+        if (!job || !node) {
+            if (doneCb) doneCb();
+            return;
+        }
+        var wasActive = (node.status === 'downloading' || node.status === 'running' || node.status === 'probing' || node.status === 'verifying');
+        if (wasActive) {
+            job.activeTransfers = Math.max(0, (job.activeTransfers || 1) - 1);
+        }
+
+        node.exitCode = report.exitCode !== undefined ? report.exitCode : null;
+        node.error = report.error || null;
+        node.wrapperResult = report.wrapperResult || report.result || null;
+        node.lastActivity = Date.now();
+
+        if (report.status === 'completed') {
+            node.status = 'completed';
+            node.progress = 100;
+            node.stageText = 'Готово';
+        } else {
+            node.status = 'failed';
+            node.stageText = 'Ошибка';
+        }
+
+        function afterTag() {
+            saveActiveJobs();
+            broadcastToAdmins({ event: 'jobProgress', job: sanitizeJobForClient(job) });
+            scheduleServerJob(job);
+            if (doneCb) doneCb();
+        }
+
+        if (node.status === 'completed' && job.tag && !node.tagAdded) {
+            addNodeTagToDb(node.nodeId, job.tag, function (tagRes) {
+                if (tagRes && tagRes.ok) node.tagAdded = true;
+                afterTag();
+            });
+        } else {
+            afterTag();
+        }
+    }
+
+    function processWaitingOnlineForNode(nodeId) {
+        if (!nodeId) return;
+        var now = Date.now();
+        for (var jobId in activeJobs) {
+            var job = activeJobs[jobId];
+            if (!job || job.status !== 'in_progress') continue;
+            if (job.offlineDeadline && now > job.offlineDeadline) continue;
+            var node = job.nodes && job.nodes[nodeId];
+            if (node && node.status === 'waiting_online') {
+                node.status = 'queued';
+                node.stageText = 'В сети — запуск доставки';
+                node.lastActivity = now;
+                node.token = crypto.randomBytes(16).toString('hex');
+                saveActiveJobs();
+                scheduleServerJob(job);
+            }
+        }
+    }
+
+    function resumeActiveJobsOnStartup() {
+        for (var jobId in activeJobs) {
+            var job = activeJobs[jobId];
+            if (job && job.status === 'in_progress') {
+                scheduleServerJob(job);
+            }
+        }
     }
 
     // Dispatch deploy command to a single agent
@@ -902,8 +1314,15 @@ module.exports = function (parent) {
         var agent = getAgent(nodeId);
 
         if (!agent) {
-            nodeEntry.status = 'failed';
-            nodeEntry.error = 'Компьютер не в сети (агент отключен)';
+            job.activeTransfers = Math.max(0, (job.activeTransfers || 1) - 1);
+            if (job.waitOfflineHours > 0) {
+                nodeEntry.status = 'waiting_online';
+                nodeEntry.stageText = 'Ожидание выхода в сеть';
+            } else {
+                nodeEntry.status = 'failed';
+                nodeEntry.error = 'Компьютер не в сети (агент отключен)';
+            }
+            saveActiveJobs();
             checkJobDone(job);
             return;
         }
@@ -920,7 +1339,7 @@ module.exports = function (parent) {
             }
         }
 
-        var downloadUrl = serverUrl + '/plugin/multideploy/dl?job=' + job.jobId + '&node=' + nodeId + '&token=' + nodeEntry.token;
+        var downloadUrl = serverUrl + '/plugin/multideploy/dl?job=' + encodeURIComponent(job.jobId) + '&node=' + encodeURIComponent(nodeId) + '&token=' + encodeURIComponent(nodeEntry.token);
         var reportUrl = serverUrl + '/plugin/multideploy/report';
         var runAfter = job.runAfter ? '1' : '0';
         var runArgs = (job.runArgs || '').replace(/'/g, "''");
@@ -954,11 +1373,11 @@ module.exports = function (parent) {
                 "    }",
                 "    $ec = $p.ExitCode;",
                 "  };",
-                "  $payload = @{ job = '" + job.jobId + "'; node = '" + nodeId + "'; status = 'completed'; exitCode = $ec; bytes = (Get-Item $dest).Length } | ConvertTo-Json;",
+                "  $payload = @{ job = '" + job.jobId + "'; node = '" + nodeId + "'; token = '" + nodeEntry.token + "'; status = 'completed'; exitCode = $ec; bytes = (Get-Item $dest).Length } | ConvertTo-Json;",
                 "  Invoke-RestMethod -Uri '" + reportUrl + "' -Method POST -Body $payload -ContentType 'application/json' | Out-Null;",
                 "} catch {",
                 "  $err = $_.Exception.Message;",
-                "  $payload = @{ job = '" + job.jobId + "'; node = '" + nodeId + "'; status = 'failed'; error = $err } | ConvertTo-Json;",
+                "  $payload = @{ job = '" + job.jobId + "'; node = '" + nodeId + "'; token = '" + nodeEntry.token + "'; status = 'failed'; error = $err } | ConvertTo-Json;",
                 "  try { Invoke-RestMethod -Uri '" + reportUrl + "' -Method POST -Body $payload -ContentType 'application/json' | Out-Null; } catch {}",
                 "}"
             ].join(' ');
@@ -975,9 +1394,9 @@ module.exports = function (parent) {
                 '    chmod +x "$dest" 2>/dev/null;',
                 '    "$dest" ' + runArgs + '; ec=$?;',
                 '  fi;',
-                '  curl -k -s -X POST -H "Content-Type: application/json" -d \'{"job":"' + job.jobId + '","node":"' + nodeId + '","status":"completed","exitCode":\'$ec\'}\' "' + reportUrl + '" >/dev/null 2>&1;',
+                '  curl -k -s -X POST -H "Content-Type: application/json" -d \'{"job":"' + job.jobId + '","node":"' + nodeId + '","token":"' + nodeEntry.token + '","status":"completed","exitCode":\'$ec\'}\' "' + reportUrl + '" >/dev/null 2>&1;',
                 'else',
-                '  curl -k -s -X POST -H "Content-Type: application/json" -d \'{"job":"' + job.jobId + '","node":"' + nodeId + '","status":"failed","error":"Загрузка не удалась"}\' "' + reportUrl + '" >/dev/null 2>&1;',
+                '  curl -k -s -X POST -H "Content-Type: application/json" -d \'{"job":"' + job.jobId + '","node":"' + nodeId + '","token":"' + nodeEntry.token + '","status":"failed","error":"Загрузка не удалась"}\' "' + reportUrl + '" >/dev/null 2>&1;',
                 'fi'
             ].join(' ');
         }
@@ -990,16 +1409,20 @@ module.exports = function (parent) {
             });
             agent.send(msg);
         } catch (e) {
+            job.activeTransfers = Math.max(0, (job.activeTransfers || 1) - 1);
             nodeEntry.status = 'failed';
             nodeEntry.error = 'Ошибка отправки команды агенту: ' + e.message;
+            saveActiveJobs();
             checkJobDone(job);
         }
     }
 
     function checkJobDone(job) {
+        if (!job || job.status === 'paused_canary') return;
         var allDone = true;
         for (var n in job.nodes) {
-            if (job.nodes[n].status === 'queued' || job.nodes[n].status === 'downloading') {
+            var st = job.nodes[n].status;
+            if (st === 'queued' || st === 'downloading' || st === 'running' || st === 'waiting_online' || st === 'probing' || st === 'verifying') {
                 allDone = false;
                 break;
             }
@@ -1131,11 +1554,17 @@ module.exports = function (parent) {
     // WebSocket RPC handler (works reliably even after hot plugin upgrades without server restart)
     obj.serveraction = function (cmd, client) {
         if (!client || !client.user) return;
+        registerConnectedClient(client);
+        var sessionToken = issueApiToken(client.user);
         var action = cmd && cmd.pluginaction;
         var requestId = cmd && cmd.requestId;
 
+        if (action === 'getApiToken') {
+            return sendToClient(client, { requestId: requestId, ok: true, apiToken: sessionToken });
+        }
+
         if (action === 'getSettings') {
-            return sendToClient(client, { requestId: requestId, ok: true, settings: getSafeSettingsObj() });
+            return sendToClient(client, { requestId: requestId, ok: true, settings: getSafeSettingsObj(), apiToken: sessionToken });
         }
 
         if (action === 'saveSettings') {
@@ -1718,13 +2147,33 @@ module.exports = function (parent) {
             },
 
             receiveServerAction: function (message) {
-                if (!message || !message.requestId) return;
+                if (!message) return;
+                if (message.apiToken) {
+                    this.apiToken = message.apiToken;
+                }
+                if (message.event === 'jobProgress' || message.event === 'jobCompleted') {
+                    if (message.job && this.nativeJob && this.nativeJob.jobId === message.job.jobId) {
+                        this.nativeJob = message.job;
+                        if (typeof this.updateMonitorUI === 'function') this.updateMonitorUI(this.nativeJob);
+                    }
+                    return;
+                }
+                if (!message.requestId) return;
                 var p = this.pendingRequests[message.requestId];
                 if (p) {
                     delete this.pendingRequests[message.requestId];
                     clearTimeout(p.timer);
                     p.resolve(message);
                 }
+            },
+
+            apiFetch: function (url, opts) {
+                var options = Object.assign({}, opts || {});
+                options.headers = Object.assign({}, options.headers || {});
+                if (this.apiToken) {
+                    options.headers['X-MultiDeploy-Token'] = this.apiToken;
+                }
+                return fetch(url, options);
             },
 
             // Read nodes directly from MeshCentral frontend in-memory state
@@ -1907,7 +2356,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.9.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2233,6 +2682,19 @@ module.exports = function (parent) {
                                         <option value="3">3</option>
                                     </select>
                                 </div>
+                            </div>
+
+                            <div id="md-offline-queue-wrap" style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155; display: flex; align-items: center; justify-content: space-between;">
+                                <div style="font-size: 13px;">
+                                    <strong>⏳ Доставить оффлайн-ПК при появлении в сети</strong>
+                                    <span style="color: #94a3b8; font-size: 12px; display: block;">Сервер сохранит задачу и автоматически доставит её при подключении агента</span>
+                                </div>
+                                <select id="md-wait-offline-hours" class="md-select" style="padding: 4px 10px; font-size: 12px;">
+                                    <option value="0" selected>Не ждать</option>
+                                    <option value="24">Ждать 24 часа</option>
+                                    <option value="72">Ждать 72 часа</option>
+                                    <option value="168">Ждать 7 дней</option>
+                                </select>
                             </div>
                         </div>
                     </div>

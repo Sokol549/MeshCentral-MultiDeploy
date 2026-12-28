@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.0.0] - 2026-12-28
+### Added
+- **Защита HTTP API и валидация путей:**
+  - Добавлена выдача сессионного `apiToken` авторизованному клиенту в `obj.serveraction` (`getApiToken`, `getSettings`) и обязательный middleware `requireAdminAuth` (`withAdminAuth`) на все маршруты `/plugin/multideploy/api/*` (проверка `req.session.userid` или заголовка `X-MultiDeploy-Token` / `Bearer`).
+  - Добавлена обязательная проверка одноразового токена узла (`report.token === node.token`) в `POST /plugin/multideploy/report` (отклонение с `403`).
+  - Добавлена строгая валидация `fileId` (`/^[a-zA-Z0-9_-]+$/`) против Path Traversal во всех точках загрузки, запуска и скачивания.
+- **Серверный оркестратор развёртывания:**
+  - Загрузка файла в `/plugin/multideploy/api/upload` с проверкой целостности `SHA-256`.
+  - Серверная очередь `activeJobs` с контролем параллельности `maxConcurrent`, поддержкой Canary (`paused_canary` / `resume-canary`), раздачей через `/plugin/multideploy/dl`, исполнением на агентах через `wsagents[nodeId]`, тегированием в БД MeshCentral, записью `history.json`, рассылкой прогресса подключённым админам (`broadcastToAdmins`) и автоматической очисткой файлов из `multideploy/files` после завершения задачи или по TTL.
+- **Досылка на оффлайн-ПК (`waitOfflineHours` + `hook_agentCoreIsStable`):**
+  - Добавлен параметр `waitOfflineHours` (`0`, `24`, `72`, `168` ч) и UI-селектор `#md-wait-offline-hours`, статус `waiting_online` для оффлайн-узлов и персистентное сохранение активных задач в `meshcentral-data/multideploy/active_jobs.json`.
+  - Реализован хук `obj.hook_agentCoreIsStable` (и периодическая проверка в серверном таймере): при появлении ожидаемого агента в сети (в том числе после рестарта MeshCentral) сервер автоматически доставляет задачу, ставит тег, финализирует задание и очищает файл дистрибутива.
+
 ## [2.9.0] - 2026-12-28
 ### Added
 - **Многофайловые `.zip`-дистрибутивы (0 внешних библиотек):**
