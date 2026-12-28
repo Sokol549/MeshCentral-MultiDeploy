@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.6.0] - 2026-12-28
+### Added
+- **Автономный кроссплатформенный тест-стенд (`npm test`):**
+  - В `package.json` добавлен скрипт `"test": "node --check multideploy.js && node tests/test-ai-agent.js"`.
+  - В `tests/test-ai-agent.js` поднят локальный мок HTTP-сервер (`127.0.0.1:0`) для детерминированного тестирования `aiChat`, `aiTest` и `webSearchSilentArgs` без выхода в интернет.
+  - Реализован статический валидатор PowerShell-скриптов `validatePowerShellScript` (баланс скобок/кавычек с учётом PS-экранирования, проверка управляющих символов, наличие `RESULT_JSON:`, лимит длины `< 7500`) и UTF-16LE Base64 roundtrip при отсутствии `pwsh`/`powershell.exe`.
+  - Добавлено опциональное поле `expectedVersion` (`md-ai-expected-version`) в UI и во враппер (`$ev`).
+  - Добавлен кэш рабочих тихих ключей `job.verifiedWorkingArgs`: при успехе на `attempts > 1` следующие узлы очереди сразу стартуют с рабочего ключа.
+
+### Fixed
+- **Устранён ложноположительный `installed: true` при обновлении ПО:** в условии `Uninstall` запись подтверждает установку только если ключ новый, изменилась `DisplayVersion`, либо одновременно совпали `expectedName` и `expectedVersion`.
+- **Обработка кода выхода `1641`:** трактуется аналогично `3010` как `installed_reboot_required` во враппере, `processAiNode` и `canAiConfirmInstalled`.
+- **Кнопка «🔁 Повторить неудачные» для ИИ-Агента:** `retryFailedCurrentJob` при `isAiAgent: true` вызывает `startAiDeploymentExecution`, сбрасывает `attempts = 1` и `status = 'queued'` только у `failed`-узлов (сохраняя `node.fileDelivered`) и не затрагивает `completed`-узлы.
+- **Пропуск лишних вызовов LLM:** при детерминированном успехе враппера (`status === 'installed'` или `'installed_reboot_required'`) `verifyAiInstallResult` не вызывается (`0` запросов к `aiChat`).
+
+### Security
+- **Безопасный `applyAiRemediation`:** произвольная строка `remediation_cmd` заменена на структурированное действие `remediation_action` (`kill_processes`, `stop_service`, `msi_uninstall_guid`, `clean_temp`) со строгой валидацией имён/GUID. Команды отправляются с `reply: true` и `responseid` (таймаут 30 сек) с ожиданием реального завершения.
+
 ## [2.4.1] - 2026-12-01
 ### Improved
 - **Расширена проверка установки в PowerShell-враппере:**
