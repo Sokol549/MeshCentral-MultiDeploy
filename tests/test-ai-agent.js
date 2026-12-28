@@ -1284,7 +1284,148 @@ async function runTests() {
         assert(csvText.includes('Аптека 2;10.0.0.16;failed;1;Простой вывод;;2'));
         console.log('✅ CSV export verified');
 
-        console.log('\n🎉 ALL 24 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // =====================================================================
+        // STAGE 3 (v2.8.0) TESTS (Gate 3)
+        // =====================================================================
+
+        // 25. Inline script packaging (.ps1 BOM+CRLF, .cmd chcp+CRLF, .sh no-BOM+LF + /bin/sh)
+        console.log('\n[Test 25] Testing inline script packaging (.ps1 BOM+CRLF, .cmd chcp+CRLF, .sh LF + /bin/sh)...');
+        const ps1Built = ui.buildInlineScriptFileData({
+            lang: 'ps1',
+            name: 'inline_cyrillic',
+            code: 'Write-Output "Аптека №1 — ёЁ"\nWrite-Output $env:MD_NODE_NAME'
+        });
+        assert.strictEqual(ps1Built.fileName, 'inline_cyrillic.ps1');
+        assert.strictEqual(ps1Built.bytes[0], 0xEF, 'Inline .ps1 must start with UTF-8 BOM 0xEF');
+        assert.strictEqual(ps1Built.bytes[1], 0xBB, 'Inline .ps1 must start with UTF-8 BOM 0xBB');
+        assert.strictEqual(ps1Built.bytes[2], 0xBF, 'Inline .ps1 must start with UTF-8 BOM 0xBF');
+        const ps1Text = Buffer.from(ps1Built.bytes.slice(3)).toString('utf8');
+        assert(ps1Text.includes('Аптека №1 — ёЁ'), 'Inline .ps1 must preserve Cyrillic');
+        assert(ps1Text.includes('\r\n'), 'Inline .ps1 must use CRLF');
+        assert(!/(?<!\r)\n/.test(ps1Text), 'Inline .ps1 must not contain bare LF');
+
+        const cmdBuilt = ui.buildInlineScriptFileData({
+            lang: 'cmd',
+            name: 'test_batch.cmd',
+            code: 'echo Аптека №1\r\nexit /b 0',
+            addChcp: true
+        });
+        const cmdText = Buffer.from(cmdBuilt.bytes).toString('utf8');
+        assert(cmdText.startsWith('@chcp 65001 >nul\r\n'), 'Inline .cmd must prepend @chcp 65001 >nul with CRLF');
+
+        const shBuilt = ui.buildInlineScriptFileData({
+            lang: 'sh',
+            name: 'inline_test.sh',
+            code: '#!/bin/sh\r\necho "Аптека №1 — ёЁ"\r\nexit 0\r\n'
+        });
+        assert(!(shBuilt.bytes[0] === 0xEF && shBuilt.bytes[1] === 0xBB && shBuilt.bytes[2] === 0xBF), 'Inline .sh must NOT have UTF-8 BOM');
+        assert(!Buffer.from(shBuilt.bytes).includes(0x0d), 'Inline .sh must NOT contain CR (\\r)');
+        const inlineShPath = path.join(shDir, shBuilt.fileName);
+        fs.writeFileSync(inlineShPath, Buffer.from(shBuilt.bytes));
+        const inlineShOut = execFileSync('/bin/sh', [inlineShPath], { encoding: 'utf8' });
+        assert(inlineShOut.includes('Аптека №1 — ёЁ'), 'Inline .sh must execute cleanly via /bin/sh');
+        console.log('✅ Inline script packaging (.ps1, .cmd, .sh) verified');
+
+        // 26. Server script library CRUD (scripts.json, starter templates, persistence, auth)
+        console.log('\n[Test 26] Testing server script library CRUD & auth...');
+        const scriptsJsonPath = path.join(testDataDir, 'multideploy', 'scripts.json');
+        assert(fs.existsSync(scriptsJsonPath), 'scripts.json must be created automatically on first run');
+
+        function callServerAction(plg, cmd, client) {
+            return new Promise((resolve) => {
+                let replied = null;
+                const cl = client || {
+                    user: { name: 'admin' },
+                    send: (raw) => { replied = JSON.parse(raw); }
+                };
+                if (client && !client.send) client.send = (raw) => { replied = JSON.parse(raw); };
+                plg.serveraction(Object.assign({ requestId: 'req_' + Date.now() }, cmd), cl);
+                setImmediate(() => resolve(replied));
+            });
+        }
+
+        // Anonymous calls without client.user must be rejected (no reply, no modification)
+        const anonReply = await callServerAction(plugin, { pluginaction: 'listScripts' }, { /* no user */ });
+        assert.strictEqual(anonReply, null, 'Anonymous listScripts without client.user must be rejected');
+        const anonSaveReply = await callServerAction(plugin, {
+            pluginaction: 'saveScript',
+            script: { name: 'Hack', code: 'evil', lang: 'ps1' }
+        }, { user: null });
+        assert.strictEqual(anonSaveReply, null, 'Anonymous saveScript without client.user must be rejected');
+
+        // listScripts returns 4 starter templates
+        const listRes1 = await callServerAction(plugin, { pluginaction: 'listScripts' });
+        assert.strictEqual(listRes1.ok, true);
+        assert(listRes1.scripts.length >= 4, 'Starter library must have at least 4 built-in templates');
+        assert(listRes1.scripts.some(s => s.fileName === 'audit_disk_ram.ps1'));
+        assert(listRes1.scripts.some(s => s.fileName === 'check_restart_service.ps1'));
+        assert(listRes1.scripts.some(s => s.fileName === 'clean_temp.ps1'));
+        assert(listRes1.scripts.some(s => s.fileName === 'check_host_port_dns.ps1'));
+
+        // saveScript creates a new script in scripts.json
+        const saveRes = await callServerAction(plugin, {
+            pluginaction: 'saveScript',
+            script: { name: 'Тест Аптека', fileName: 'apteka_check', lang: 'ps1', code: 'Write-Output $env:MD_NODE_NAME' }
+        });
+        assert.strictEqual(saveRes.ok, true);
+        assert(saveRes.script && saveRes.script.id);
+        assert.strictEqual(saveRes.script.fileName, 'apteka_check.ps1');
+        const createdId = saveRes.script.id;
+
+        // Re-instantiate plugin (simulate server restart) and verify persistence
+        const pluginRestarted = multideployFactory({
+            meshServer: mockMeshServer,
+            aiBaseUrl: mockHttp.baseUrl + '/v1',
+            aiApiKey: 'test-key'
+        });
+        const listRes2 = await callServerAction(pluginRestarted, { pluginaction: 'listScripts' });
+        assert.strictEqual(listRes2.ok, true);
+        const persisted = listRes2.scripts.find(s => s.id === createdId);
+        assert(persisted, 'Saved script must survive plugin re-instantiation');
+        assert.strictEqual(persisted.name, 'Тест Аптека');
+
+        // deleteScript removes the script from scripts.json
+        const delRes = await callServerAction(pluginRestarted, { pluginaction: 'deleteScript', id: createdId });
+        assert.strictEqual(delRes.ok, true);
+        const listRes3 = await callServerAction(pluginRestarted, { pluginaction: 'listScripts' });
+        assert(!listRes3.scripts.some(s => s.id === createdId), 'Deleted script must be removed from scripts.json');
+        console.log('✅ Server script library CRUD, persistence & auth verified');
+
+        // 27. Context variables MD_NODE_NAME & MD_NODE_IP with special characters (no injection)
+        console.log('\n[Test 27] Testing MD_NODE_NAME & MD_NODE_IP escaping & injection safety...');
+        const trickyName = "Аптека '1' \"Центр\" $(calc) `n";
+        const trickyIp = '10.20.30.40';
+        const psEnvWrapper = ui.buildWindowsScriptWrapperScript({
+            fullPath: 'C:\\Temp\\check.ps1',
+            runArgs: '',
+            scriptTimeout: 60,
+            nodeName: trickyName,
+            nodeIp: trickyIp
+        });
+        const psEnvVal = validatePowerShellScript(psEnvWrapper);
+        assert.strictEqual(psEnvVal.valid, true, 'PS wrapper with tricky MD_NODE_NAME failed validation: ' + psEnvVal.errors.join('; '));
+        assert(psEnvWrapper.includes('$env:MD_NODE_NAME='), 'PS wrapper must set $env:MD_NODE_NAME');
+        assert(psEnvWrapper.includes('$env:MD_NODE_IP='), 'PS wrapper must set $env:MD_NODE_IP');
+        const b64Match = psEnvWrapper.match(/\$env:MD_NODE_NAME=\$u\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/);
+        assert(b64Match, 'MD_NODE_NAME must be safely Base64-decoded in PowerShell');
+        assert.strictEqual(Buffer.from(b64Match[1], 'base64').toString('utf8'), trickyName);
+
+        // Verify Linux wrapper with the exact same tricky MD_NODE_NAME via real /bin/sh
+        const shEnvPath = path.join(shDir, 'env_check.sh');
+        fs.writeFileSync(shEnvPath, '#!/bin/sh\nprintf "NAME=%s|IP=%s\\n" "$MD_NODE_NAME" "$MD_NODE_IP"\n');
+        const cmdEnvLinux = ui.buildLinuxScriptWrapperCommand({
+            fullPath: shEnvPath,
+            scriptTimeout: 10,
+            nodeName: trickyName,
+            nodeIp: trickyIp
+        });
+        const outEnvLinux = execFileSync('/bin/sh', ['-c', cmdEnvLinux], { encoding: 'utf8' });
+        const resEnvLinux = ui.parseWrapperResultJson(outEnvLinux);
+        assert.strictEqual(resEnvLinux.status, 'installed');
+        assert(resEnvLinux.log_tail.includes('NAME=' + trickyName + '|IP=' + trickyIp), 'Linux script must receive exact uncorrupted MD_NODE_NAME and MD_NODE_IP');
+        console.log('✅ MD_NODE_NAME & MD_NODE_IP escaping & injection safety verified');
+
+        console.log('\n🎉 ALL 27 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {

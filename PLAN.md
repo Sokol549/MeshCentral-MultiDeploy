@@ -36,7 +36,7 @@
 | :--- | :---: | :--- | :---: | :---: |
 | **Этап 1** | `v2.6.0` | Автономный Linux тест-стенд, фикс багов `expectedName` и `Повторить неудачные`, пропуск лишних вызовов LLM, безопасный remediation | ✅ DONE | `develop` / 2026-12-28 |
 | **Этап 2** | `v2.7.0` | Режим «Выполнение скрипта» (`.ps1`/`.bat`/`.sh`), честный статус успеха (`exit_code` + `expectedOutput`), полный сбор `stdout`/`stderr`, экспорт CSV | ✅ DONE | `develop` / 2026-12-28 |
-| **Этап 3** | `v2.8.0` | Встроенный редактор скриптов (UTF-8 BOM для PS 5.1), серверная библиотека шаблонов `scripts.json`, переменные узла | ⏳ PENDING | — |
+| **Этап 3** | `v2.8.0` | Встроенный редактор скриптов (UTF-8 BOM для PS 5.1), серверная библиотека шаблонов `scripts.json`, переменные узла | ✅ DONE | `develop` / 2026-12-28 |
 | **Этап 4** | `v2.9.0` | Многофайловые `.zip`-дистрибутивы (парсинг ZIP в JS + распаковка), Pre-flight проверки до закачки, тестовая волна Canary | ⏳ PENDING | — |
 | **Этап 5** | `v3.0.0` | Закрытие уязвимостей HTTP API, перенос очереди и раздачи файлов на сервер, автодосылка на оффлайн-ПК (`hook_agentCoreIsStable`) | ⏳ PENDING | — |
 
@@ -131,10 +131,10 @@
    - Безопасная передача в окружение запускаемого скрипта переменных `MD_NODE_NAME` и `MD_NODE_IP`.
 
 ### ✅ Обязательная проверка Этапа 3 (Gate 3)
-- [ ] Проходят все тесты Gate 1–2.
-- [ ] Автотест: бинарный буфер inline `.ps1` начинается ровно с `[0xEF, 0xBB, 0xBF]`, сохраняет кириллицу (`"Аптека №1 — ёЁ"`) и `CRLF`; буфер `.sh` не содержит ни BOM, ни `\r` и исполняется через `/bin/sh`.
-- [ ] Автотест: CRUD библиотеки скриптов (`listScripts`, `saveScript`, `deleteScript`) сохраняет данные в `scripts.json`, переживает пересоздание экземпляра плагина и отклоняет анонимные вызовы без `client.user`.
-- [ ] Автотест: спецсимволы в `MD_NODE_NAME` (`Аптека '1' "Центр" $(calc) ` + `` `n ``) экранируются без инъекции (`validatePowerShellScript` проходит).
+- [x] Проходят все тесты Gate 1–2.
+- [x] Автотест: бинарный буфер inline `.ps1` начинается ровно с `[0xEF, 0xBB, 0xBF]`, сохраняет кириллицу (`"Аптека №1 — ёЁ"`) и `CRLF`; буфер `.sh` не содержит ни BOM, ни `\r` и исполняется через `/bin/sh`.
+- [x] Автотест: CRUD библиотеки скриптов (`listScripts`, `saveScript`, `deleteScript`) сохраняет данные в `scripts.json`, переживает пересоздание экземпляра плагина и отклоняет анонимные вызовы без `client.user`.
+- [x] Автотест: спецсимволы в `MD_NODE_NAME` (`Аптека '1' "Центр" $(calc) ` + `` `n ``) экранируются без инъекции (`validatePowerShellScript` проходит).
 
 ---
 
@@ -189,3 +189,4 @@
 - **Подготовка плана:** Репозиторий склонирован в `/home/sokol/Work/MeshCentral-MultiDeploy`, создана локальная ветка `develop`, добавлен `PLAN.md`. Готово к Этапу 1.
 - **Этап 1 (`v2.6.0`, 2026-12-28):** Выполнены все задачи Этапа 1. Поднят оффлайн мок HTTP-сервер (`127.0.0.1:0`) и статический валидатор `validatePowerShellScript` в `tests/test-ai-agent.js`, добавлен `npm test` в `package.json`. Исправлены: логика `Uninstall` (`expectedName` + `expectedVersion`, код `1641`), `retryFailedCurrentJob` для ИИ-Агента, пропуск вызовов LLM при `status: 'installed'`/`'installed_reboot_required'`, кэш `job.verifiedWorkingArgs` и безопасный `applyAiRemediation` (`remediation_action` + `reply: true` / `responseid`). Все 19 автотестов прошли (длина EXE-враппера `7322` символов `< 7500`). Готово к Этапу 2.
 - **Этап 2 (`v2.7.0`, 2026-12-28):** Выполнены все задачи Этапа 2. Добавлен режим `job.mode = 'install' | 'script'` с автопереключением для `.ps1`/`.bat`/`.cmd`/`.sh`, очищены системные флаги в `onAiPresetChange` и `inspectLocalInstallerSignature`, добавлены `runAsUser`, `scriptTimeout`, `expectedOutput` и `failOnStderr`. Реализованы `buildWindowsScriptWrapperScript` (`cmdLength = 5858 < 6000`), `buildLinuxScriptWrapperCommand` (проверено реальным `/bin/sh`), исправлены `runNativeFile` и `dispatchNodeDeploy`, добавлен сбор `stdout`/`stderr` в `log_tail` и экспорт в CSV с UTF-8 BOM (`\uFEFF`) и `;`. В режиме скрипта отключены опрос `Uninstall`, `webSearchSilentArgs` и перебор ключей установки. Все 24 автотеста (`npm test`) прошли на 100%. Готово к Этапу 3.
+- **Этап 3 (`v2.8.0`, 2026-12-28):** Выполнены все задачи Этапа 3. Добавлен встроенный редактор скриптов (`buildInlineScriptFileData`) с переключением источника («Загрузить файл» / «Редактор кода / Библиотека»), упаковкой `.ps1` в UTF-8 с BOM (`0xEF 0xBB 0xBF`) + `CRLF`, `.cmd` с `@chcp 65001 >nul` + `CRLF` и `.sh` без BOM + `LF`. Реализована серверная библиотека шаблонов `scripts.json` с 4 стартовыми шаблонами и защищённым CRUD (`listScripts`, `saveScript`, `deleteScript` с проверкой `client.user`). Добавлена безопасная передача `MD_NODE_NAME` и `MD_NODE_IP` в Windows (UTF-8 Base64) и Linux (`export` с POSIX-экранированием). Все 27 автотестов (`npm test`) прошли на 100%. Готово к Этапу 4.

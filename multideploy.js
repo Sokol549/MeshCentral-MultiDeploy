@@ -22,6 +22,7 @@ module.exports = function (parent) {
     var filesStorageDir = path.join(pluginStorageDir, 'files');
     var historyFile = path.join(pluginStorageDir, 'history.json');
     var settingsFile = path.join(pluginStorageDir, 'settings.json');
+    var scriptsFile = path.join(pluginStorageDir, 'scripts.json');
 
     // Default configuration including AI Agent settings
     var defaultSettings = {
@@ -74,6 +75,122 @@ module.exports = function (parent) {
     } catch (e) {
         console.log('[MultiDeploy] Init error:', e.message);
     }
+
+    var DEFAULT_SCRIPTS = [
+        {
+            id: 'builtin_audit_disk_ram',
+            name: 'Аудит свободного места на дисках и RAM',
+            fileName: 'audit_disk_ram.ps1',
+            lang: 'ps1',
+            description: 'Выводит свободное место на локальных дисках и объём доступной оперативной памяти.',
+            builtin: true,
+            updatedAt: 0,
+            code: [
+                '$nodeName = if ($env:MD_NODE_NAME) { $env:MD_NODE_NAME } else { $env:COMPUTERNAME }',
+                '$os = Get-CimInstance Win32_OperatingSystem',
+                '$totalRamGb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)',
+                '$freeRamGb = [math]::Round($os.FreePhysicalMemory / 1MB, 2)',
+                '$disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {',
+                '    $freeGb = [math]::Round($_.FreeSpace / 1GB, 2)',
+                '    $sizeGb = [math]::Round($_.Size / 1GB, 2)',
+                '    "$($_.DeviceID) $freeGb/$sizeGb GB"',
+                '}',
+                'Write-Output ("[$nodeName] RAM: $freeRamGb/$totalRamGb GB | Диски: " + ($disks -join "; "))'
+            ].join('\n')
+        },
+        {
+            id: 'builtin_service_restart',
+            name: 'Проверка и перезапуск службы Windows',
+            fileName: 'check_restart_service.ps1',
+            lang: 'ps1',
+            description: 'Проверяет состояние указанной службы Windows и запускает/перезапускает её.',
+            builtin: true,
+            updatedAt: 0,
+            code: [
+                'param([string]$ServiceName = "Spooler")',
+                '$svc = Get-Service -Name $ServiceName -ErrorAction Stop',
+                'if ($svc.Status -ne "Running") {',
+                '    Start-Service -Name $ServiceName -ErrorAction Stop',
+                '    Write-Output "Служба $ServiceName запущена"',
+                '} else {',
+                '    Restart-Service -Name $ServiceName -Force -ErrorAction Stop',
+                '    Write-Output "Служба $ServiceName перезапущена (Running)"',
+                '}'
+            ].join('\n')
+        },
+        {
+            id: 'builtin_clean_temp',
+            name: 'Очистка временных папок Temp',
+            fileName: 'clean_temp.ps1',
+            lang: 'ps1',
+            description: 'Удаляет временные файлы старше 7 дней из %TEMP% и C:\\Windows\\Temp.',
+            builtin: true,
+            updatedAt: 0,
+            code: [
+                'param([int]$Days = 7)',
+                '$limit = (Get-Date).AddDays(-$Days)',
+                '$paths = @($env:TEMP, "$env:SystemRoot\\Temp") | Select-Object -Unique',
+                '$removed = 0; $freedBytes = 0L',
+                'foreach ($p in $paths) {',
+                '    if (Test-Path $p) {',
+                '        Get-ChildItem -Path $p -Force -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $limit } | ForEach-Object {',
+                '            $sz = $_.Length',
+                '            try { Remove-Item $_.FullName -Force -ErrorAction Stop; $removed++; $freedBytes += $sz } catch {}',
+                '        }',
+                '    }',
+                '}',
+                '$freedMb = [math]::Round($freedBytes / 1MB, 2)',
+                'Write-Output "Удалено файлов: $removed, освобождено: $freedMb MB"'
+            ].join('\n')
+        },
+        {
+            id: 'builtin_net_check',
+            name: 'Проверка доступности хоста/порта и DNS',
+            fileName: 'check_host_port_dns.ps1',
+            lang: 'ps1',
+            description: 'Проверяет разрешение DNS-имени и TCP-подключение к целевому хосту и порту.',
+            builtin: true,
+            updatedAt: 0,
+            code: [
+                'param([string]$TargetHost = "8.8.8.8", [int]$Port = 443, [int]$TimeoutMs = 3000)',
+                '$ips = [System.Net.Dns]::GetHostAddresses($TargetHost) | ForEach-Object { $_.IPAddressToString }',
+                '$tcp = New-Object System.Net.Sockets.TcpClient',
+                '$iar = $tcp.BeginConnect($TargetHost, $Port, $null, $null)',
+                '$ok = $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)',
+                'if (-not $ok) { $tcp.Close(); Write-Error "Таймаут подключения к ${TargetHost}:${Port}"; exit 1 }',
+                'try { $tcp.EndConnect($iar); $tcp.Close() } catch { Write-Error "Порт ${TargetHost}:${Port} недоступен: $($_.Exception.Message)"; exit 1 }',
+                'Write-Output ("OK: $TargetHost (" + ($ips -join ",") + ") порт $Port доступен")'
+            ].join('\n')
+        }
+    ];
+
+    function ensureScriptsLibrary() {
+        try {
+            if (!fs.existsSync(pluginStorageDir)) fs.mkdirSync(pluginStorageDir, { recursive: true });
+            if (fs.existsSync(scriptsFile)) {
+                var parsed = JSON.parse(fs.readFileSync(scriptsFile, 'utf8'));
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to load scripts library:', e.message);
+        }
+        var initial = DEFAULT_SCRIPTS.map(function (s) { return Object.assign({}, s); });
+        saveScriptsLibrary(initial);
+        return initial;
+    }
+
+    function saveScriptsLibrary(scripts) {
+        try {
+            if (!fs.existsSync(pluginStorageDir)) fs.mkdirSync(pluginStorageDir, { recursive: true });
+            fs.writeFileSync(scriptsFile, JSON.stringify(scripts, null, 2), 'utf8');
+            return true;
+        } catch (e) {
+            console.log('[MultiDeploy] Failed to save scripts library:', e.message);
+            return false;
+        }
+    }
+
+    ensureScriptsLibrary();
 
     function saveHistory() {
         try {
@@ -1071,6 +1188,72 @@ module.exports = function (parent) {
                 sendToClient(client, Object.assign({ requestId: requestId }, result));
             });
         }
+
+        if (action === 'listScripts') {
+            return sendToClient(client, { requestId: requestId, ok: true, scripts: ensureScriptsLibrary() });
+        }
+
+        if (action === 'saveScript') {
+            var input = (cmd && cmd.script && typeof cmd.script === 'object') ? cmd.script : (cmd || {});
+            var sName = String(input.name || '').trim();
+            var sCode = String(input.code || '');
+            var sLang = String(input.lang || 'ps1').toLowerCase();
+            if (sLang !== 'ps1' && sLang !== 'cmd' && sLang !== 'sh') sLang = 'ps1';
+            if (!sName || !sCode.trim()) {
+                return sendToClient(client, { requestId: requestId, ok: false, error: 'Укажите название и код скрипта' });
+            }
+            var rawFileName = String(input.fileName || sName).trim().replace(/[\\/:*?"<>|]/g, '_');
+            if (!rawFileName) rawFileName = 'script';
+            if (!/\.(ps1|bat|cmd|sh)$/i.test(rawFileName)) rawFileName += '.' + sLang;
+
+            var scripts = ensureScriptsLibrary();
+            var sId = input.id ? String(input.id).trim() : '';
+            var existingIdx = sId ? scripts.findIndex(function (x) { return x.id === sId; }) : -1;
+            var entry;
+            if (existingIdx !== -1) {
+                entry = Object.assign({}, scripts[existingIdx], {
+                    name: sName,
+                    fileName: rawFileName,
+                    lang: sLang,
+                    description: String(input.description || scripts[existingIdx].description || ''),
+                    code: sCode,
+                    updatedAt: Date.now()
+                });
+                scripts[existingIdx] = entry;
+            } else {
+                entry = {
+                    id: sId || ('scr_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex')),
+                    name: sName,
+                    fileName: rawFileName,
+                    lang: sLang,
+                    description: String(input.description || ''),
+                    builtin: false,
+                    code: sCode,
+                    updatedAt: Date.now()
+                };
+                scripts.push(entry);
+            }
+            if (!saveScriptsLibrary(scripts)) {
+                return sendToClient(client, { requestId: requestId, ok: false, error: 'Не удалось сохранить scripts.json' });
+            }
+            return sendToClient(client, { requestId: requestId, ok: true, script: entry, scripts: scripts });
+        }
+
+        if (action === 'deleteScript') {
+            var delId = String((cmd && cmd.id) || '').trim();
+            if (!delId) {
+                return sendToClient(client, { requestId: requestId, ok: false, error: 'Не указан id скрипта' });
+            }
+            var currentScripts = ensureScriptsLibrary();
+            var nextScripts = currentScripts.filter(function (x) { return x.id !== delId; });
+            if (nextScripts.length === currentScripts.length) {
+                return sendToClient(client, { requestId: requestId, ok: false, error: 'Скрипт не найден' });
+            }
+            if (!saveScriptsLibrary(nextScripts)) {
+                return sendToClient(client, { requestId: requestId, ok: false, error: 'Не удалось обновить scripts.json' });
+            }
+            return sendToClient(client, { requestId: requestId, ok: true, deletedId: delId, scripts: nextScripts });
+        }
     };
 
     function fetchJsonGet(targetUrl, timeoutMs, cb) {
@@ -1724,7 +1907,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.7.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.8.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -1852,12 +2035,49 @@ module.exports = function (parent) {
                                 <button type="button" id="md-mode-btn-script" class="md-btn md-btn-secondary" style="font-size: 12px; padding: 5px 12px;" onclick="window.MultiDeployPlugin.setAiMode('script')">📜 Выполнение скрипта</button>
                             </div>
                         </div>
+                        <div id="md-script-source-wrap" style="display: none; margin-bottom: 12px; gap: 6px; align-items: center; flex-wrap: wrap;">
+                            <span style="font-size: 12px; color: #94a3b8; margin-right: 4px;">Источник скрипта:</span>
+                            <button type="button" id="md-source-btn-file" class="md-btn md-btn-ai" style="font-size: 12px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.setScriptSource('file')">📂 Загрузить файл</button>
+                            <button type="button" id="md-source-btn-editor" class="md-btn md-btn-secondary" style="font-size: 12px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.setScriptSource('editor')">✍️ Редактор кода / Библиотека</button>
+                        </div>
                         <div class="md-dropzone" id="md-dropzone" onclick="document.getElementById('md-file-input').click()">
                             <input type="file" id="md-file-input" style="display: none;" onchange="window.MultiDeployPlugin.handleAiFileSelect(this.files)">
                             <div id="md-file-info">
                                 <div style="font-size: 24px; margin-bottom: 6px;">📂</div>
                                 <div style="font-weight: 500;">Нажмите или перетащите файл сюда</div>
                                 <div style="font-size: 12px; color: #64748b; margin-top: 4px;">.msi, .exe, .ps1, .bat, .cmd, .sh, .zip и любые дистрибутивы</div>
+                            </div>
+                        </div>
+                        <div id="md-inline-script-wrap" style="display: none; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px;">
+                            <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
+                                <select id="md-script-lib-select" class="md-select" style="flex: 1; min-width: 220px;" onchange="window.MultiDeployPlugin.onScriptTemplateSelect(this.value)">
+                                    <option value="">-- Выберите шаблон из библиотеки или пишите новый --</option>
+                                </select>
+                                <button type="button" class="md-btn md-btn-secondary" style="font-size: 11px; padding: 5px 10px;" onclick="window.MultiDeployPlugin.saveCurrentInlineScript()">💾 Сохранить в библиотеку</button>
+                                <button type="button" class="md-btn md-btn-secondary" style="font-size: 11px; padding: 5px 10px; color: #fca5a5;" onclick="window.MultiDeployPlugin.deleteSelectedLibraryScript()">🗑️ Удалить</button>
+                            </div>
+                            <div style="display: grid; grid-template-columns: 180px 1fr; gap: 10px; margin-bottom: 10px;">
+                                <div>
+                                    <label style="font-size: 11px; color: #94a3b8; display: block; margin-bottom: 3px;">Язык скрипта:</label>
+                                    <select id="md-inline-lang" class="md-select" style="width: 100%;" onchange="window.MultiDeployPlugin.onInlineLangChange(this.value)">
+                                        <option value="ps1" selected>PowerShell (.ps1)</option>
+                                        <option value="cmd">Batch (.cmd)</option>
+                                        <option value="sh">Bash (.sh)</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="font-size: 11px; color: #94a3b8; display: block; margin-bottom: 3px;">Имя скрипта:</label>
+                                    <input type="text" id="md-inline-name" class="md-input" style="width: 96%;" value="custom_script.ps1" placeholder="Например: audit_disk.ps1" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                                </div>
+                            </div>
+                            <div id="md-inline-chcp-wrap" style="display: none; margin-bottom: 8px; font-size: 12px; color: #cbd5e1;">
+                                <label style="cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                    <input type="checkbox" id="md-inline-chcp" checked> Добавить пролог <code>@chcp 65001 &gt;nul</code> (UTF-8 для cmd.exe)
+                                </label>
+                            </div>
+                            <textarea id="md-inline-code" class="md-input" rows="8" style="width: 98%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; resize: vertical; background: #020617; color: #e2e8f0;" placeholder="Введите код скрипта..." onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();"></textarea>
+                            <div style="font-size: 11px; color: #64748b; margin-top: 6px;">
+                                💡 Переменные окружения узла: <code>$env:MD_NODE_NAME</code>, <code>$env:MD_NODE_IP</code> (Windows) | <code>$MD_NODE_NAME</code>, <code>$MD_NODE_IP</code> (Linux)
                             </div>
                         </div>
                     </div>
@@ -2107,6 +2327,14 @@ module.exports = function (parent) {
                 showHide('md-ai-script-timeout-wrap', isScript);
                 showHide('md-ai-expected-output-wrap', isScript);
                 showHide('md-ai-fail-stderr-wrap', isScript);
+                var srcWrap = document.getElementById('md-script-source-wrap');
+                if (srcWrap) srcWrap.style.display = isScript ? 'flex' : 'none';
+                if (isScript) {
+                    this.setScriptSource(this.scriptSource || 'file');
+                } else {
+                    showHide('md-dropzone', true);
+                    showHide('md-inline-script-wrap', false);
+                }
 
                 var titleEl = document.getElementById('md-ai-params-title');
                 if (titleEl) titleEl.innerText = isScript ? '⚙️ 3. ПАРАМЕТРЫ ВЫПОЛНЕНИЯ СКРИПТА' : '⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ';
@@ -2114,6 +2342,196 @@ module.exports = function (parent) {
                 if (argsLbl) argsLbl.innerText = isScript ? 'Аргументы скрипта (опционально):' : 'Ключи тихой установки (аргументы):';
                 var startBtn = document.getElementById('md-ai-start-btn');
                 if (startBtn) startBtn.innerText = isScript ? '📜 Запустить скрипт на компьютерах' : '🤖 Запустить ИИ-Агента развёртывания';
+            },
+
+            setScriptSource: function (source) {
+                var s = (source === 'editor') ? 'editor' : 'file';
+                this.scriptSource = s;
+                var btnFile = document.getElementById('md-source-btn-file');
+                var btnEd = document.getElementById('md-source-btn-editor');
+                if (btnFile) btnFile.className = (s === 'file') ? 'md-btn md-btn-ai' : 'md-btn md-btn-secondary';
+                if (btnEd) btnEd.className = (s === 'editor') ? 'md-btn md-btn-ai' : 'md-btn md-btn-secondary';
+                var dz = document.getElementById('md-dropzone');
+                var ed = document.getElementById('md-inline-script-wrap');
+                if (dz) dz.style.display = (s === 'file') ? '' : 'none';
+                if (ed) ed.style.display = (s === 'editor') ? '' : 'none';
+                if (s === 'editor' && (!this.scriptLibrary || !this.scriptLibrary.length)) {
+                    this.loadScriptLibrary();
+                }
+            },
+
+            onInlineLangChange: function (lang) {
+                var l = (lang === 'cmd' || lang === 'sh') ? lang : 'ps1';
+                var nameEl = document.getElementById('md-inline-name');
+                if (nameEl) {
+                    var cur = (nameEl.value || '').trim() || 'custom_script';
+                    cur = cur.replace(/\.(ps1|bat|cmd|sh)$/i, '');
+                    nameEl.value = cur + '.' + l;
+                }
+                var chcpWrap = document.getElementById('md-inline-chcp-wrap');
+                if (chcpWrap) chcpWrap.style.display = (l === 'cmd') ? '' : 'none';
+            },
+
+            loadScriptLibrary: function () {
+                var self = this;
+                return self.sendServerAction({ pluginaction: 'listScripts' }).then(function (res) {
+                    if (res && res.ok && Array.isArray(res.scripts)) {
+                        self.scriptLibrary = res.scripts;
+                        self.renderScriptLibrarySelect();
+                    }
+                    return res;
+                }).catch(function () {});
+            },
+
+            renderScriptLibrarySelect: function (selectedId) {
+                var sel = document.getElementById('md-script-lib-select');
+                if (!sel) return;
+                var list = this.scriptLibrary || [];
+                var html = '<option value="">-- Выберите шаблон из библиотеки или пишите новый --</option>';
+                list.forEach(function (s) {
+                    var prefix = s.builtin ? '📌 ' : '⭐ ';
+                    html += '<option value="' + String(s.id).replace(/"/g, '&quot;') + '">' + prefix + String(s.name || s.fileName || s.id).replace(/</g, '&lt;') + ' (.' + (s.lang || 'ps1') + ')</option>';
+                });
+                sel.innerHTML = html;
+                if (selectedId) sel.value = selectedId;
+            },
+
+            onScriptTemplateSelect: function (id) {
+                if (!id) return;
+                var list = this.scriptLibrary || [];
+                var found = list.find(function (s) { return s.id === id; });
+                if (!found) return;
+                var langEl = document.getElementById('md-inline-lang');
+                var nameEl = document.getElementById('md-inline-name');
+                var codeEl = document.getElementById('md-inline-code');
+                if (langEl) langEl.value = found.lang || 'ps1';
+                this.onInlineLangChange(found.lang || 'ps1');
+                if (nameEl) nameEl.value = found.fileName || ('script.' + (found.lang || 'ps1'));
+                if (codeEl) codeEl.value = found.code || '';
+            },
+
+            saveCurrentInlineScript: function () {
+                var self = this;
+                var langEl = document.getElementById('md-inline-lang');
+                var nameEl = document.getElementById('md-inline-name');
+                var codeEl = document.getElementById('md-inline-code');
+                var selEl = document.getElementById('md-script-lib-select');
+                var lang = langEl ? langEl.value : 'ps1';
+                var fileName = nameEl ? nameEl.value.trim() : '';
+                var code = codeEl ? codeEl.value : '';
+                if (!code.trim()) { alert('Введите код скрипта перед сохранением.'); return Promise.resolve(); }
+                var existingId = selEl ? selEl.value : '';
+                var existing = (self.scriptLibrary || []).find(function (s) { return s.id === existingId; });
+                var defaultTitle = (existing && !existing.builtin) ? existing.name : (fileName.replace(/\.(ps1|bat|cmd|sh)$/i, '') || 'Мой скрипт');
+                var title = (typeof prompt === 'function') ? prompt('Название шаблона в библиотеке:', defaultTitle) : defaultTitle;
+                if (!title) return Promise.resolve();
+                return self.sendServerAction({
+                    pluginaction: 'saveScript',
+                    script: {
+                        id: (existing && !existing.builtin) ? existing.id : '',
+                        name: title.trim(),
+                        fileName: fileName || ('script.' + lang),
+                        lang: lang,
+                        code: code
+                    }
+                }).then(function (res) {
+                    if (res && res.ok) {
+                        self.scriptLibrary = res.scripts || self.scriptLibrary;
+                        self.renderScriptLibrarySelect(res.script && res.script.id);
+                    } else if (res && res.error) {
+                        alert('Ошибка сохранения: ' + res.error);
+                    }
+                    return res;
+                });
+            },
+
+            deleteSelectedLibraryScript: function () {
+                var self = this;
+                var selEl = document.getElementById('md-script-lib-select');
+                var id = selEl ? selEl.value : '';
+                if (!id) { alert('Выберите шаблон из списка для удаления.'); return Promise.resolve(); }
+                return self.sendServerAction({ pluginaction: 'deleteScript', id: id }).then(function (res) {
+                    if (res && res.ok) {
+                        self.scriptLibrary = res.scripts || [];
+                        self.renderScriptLibrarySelect('');
+                    } else if (res && res.error) {
+                        alert('Ошибка удаления: ' + res.error);
+                    }
+                    return res;
+                });
+            },
+
+            encodeUtf8Base64: function (str) {
+                var s = String(str || '');
+                if (typeof Buffer !== 'undefined') return Buffer.from(s, 'utf8').toString('base64');
+                var bytes;
+                if (typeof TextEncoder !== 'undefined') {
+                    bytes = new TextEncoder().encode(s);
+                } else {
+                    var u = unescape(encodeURIComponent(s));
+                    bytes = new Uint8Array(u.length);
+                    for (var i = 0; i < u.length; i++) bytes[i] = u.charCodeAt(i);
+                }
+                var bin = '';
+                for (var j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+                return btoa(bin);
+            },
+
+            buildInlineScriptFileData: function (opts) {
+                var o = opts || {};
+                var lang = String(o.lang || 'ps1').toLowerCase();
+                if (lang !== 'ps1' && lang !== 'cmd' && lang !== 'sh') lang = 'ps1';
+                var rawName = String(o.name || ('script.' + lang)).trim().replace(/[\\/:*?"<>|]/g, '_');
+                if (!rawName) rawName = 'script.' + lang;
+                if (!/\.(ps1|bat|cmd|sh)$/i.test(rawName)) rawName += '.' + lang;
+
+                var text = String(o.code || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+                if (lang === 'cmd' && o.addChcp !== false && !/^\s*@?chcp\s+65001\b/im.test(text)) {
+                    text = '@chcp 65001 >nul\n' + text;
+                }
+                if (lang === 'ps1' || lang === 'cmd') {
+                    text = text.replace(/\n/g, '\r\n');
+                }
+
+                var encodedBytes;
+                if (typeof Buffer !== 'undefined') {
+                    encodedBytes = new Uint8Array(Buffer.from(text, 'utf8'));
+                } else if (typeof TextEncoder !== 'undefined') {
+                    encodedBytes = new TextEncoder().encode(text);
+                } else {
+                    var u = unescape(encodeURIComponent(text));
+                    encodedBytes = new Uint8Array(u.length);
+                    for (var i = 0; i < u.length; i++) encodedBytes[i] = u.charCodeAt(i);
+                }
+
+                var finalBytes;
+                if (lang === 'ps1') {
+                    finalBytes = new Uint8Array(3 + encodedBytes.length);
+                    finalBytes[0] = 0xEF;
+                    finalBytes[1] = 0xBB;
+                    finalBytes[2] = 0xBF;
+                    finalBytes.set(encodedBytes, 3);
+                } else {
+                    finalBytes = encodedBytes;
+                }
+
+                return {
+                    fileName: rawName,
+                    lang: lang,
+                    bytes: finalBytes,
+                    size: finalBytes.length,
+                    createFileObject: function () {
+                        if (typeof File === 'function') {
+                            return new File([finalBytes], rawName, { type: 'text/plain;charset=utf-8' });
+                        }
+                        if (typeof Blob === 'function') {
+                            var blob = new Blob([finalBytes], { type: 'text/plain;charset=utf-8' });
+                            blob.name = rawName;
+                            return blob;
+                        }
+                        return { name: rawName, size: finalBytes.length, bytes: finalBytes };
+                    }
+                };
             },
 
             onAiPresetChange: function (val) {
@@ -2529,6 +2947,21 @@ module.exports = function (parent) {
                     alert('Пожалуйста, выберите хотя бы одну аптеку или компьютер.');
                     return;
                 }
+                var mode = (self.aiMode === 'script') ? 'script' : 'install';
+                if (mode === 'script' && self.scriptSource === 'editor') {
+                    var inLang = (document.getElementById('md-inline-lang') ? document.getElementById('md-inline-lang').value : 'ps1');
+                    var inName = (document.getElementById('md-inline-name') ? document.getElementById('md-inline-name').value : '');
+                    var inCode = (document.getElementById('md-inline-code') ? document.getElementById('md-inline-code').value : '');
+                    var inChcp = !!(document.getElementById('md-inline-chcp') && document.getElementById('md-inline-chcp').checked);
+                    if (!inCode.trim()) {
+                        alert('Пожалуйста, введите код скрипта.');
+                        return;
+                    }
+                    var built = self.buildInlineScriptFileData({ lang: inLang, name: inName, code: inCode, addChcp: inChcp });
+                    var inlineFile = built.createFileObject();
+                    self.uploadedFile = { file: inlineFile, fileName: built.fileName, fileSize: built.size };
+                    self.uploadedFiles = [inlineFile];
+                }
                 if (!self.uploadedFile || !self.uploadedFile.file) {
                     alert('Пожалуйста, выберите установочный файл для развёртывания.');
                     return;
@@ -2545,7 +2978,6 @@ module.exports = function (parent) {
                 var autoClean = document.getElementById('md-ai-autoclean').checked;
                 var upgradeMode = !!(document.getElementById('md-ai-upgrade-mode') && document.getElementById('md-ai-upgrade-mode').checked);
                 var concurrency = parseInt(document.getElementById('md-ai-concurrency').value) || 3;
-                var mode = (self.aiMode === 'script') ? 'script' : 'install';
                 var runAsUser = (document.getElementById('md-ai-run-as-user') ? parseInt(document.getElementById('md-ai-run-as-user').value, 10) : 0) || 0;
                 var scriptTimeout = (document.getElementById('md-ai-script-timeout') ? parseInt(document.getElementById('md-ai-script-timeout').value, 10) : 120) || 120;
                 var expectedOutput = (document.getElementById('md-ai-expected-output') ? document.getElementById('md-ai-expected-output').value : '').trim();
@@ -3028,9 +3460,14 @@ module.exports = function (parent) {
                 var expectedFile = (opts && opts.expectedFile ? String(opts.expectedFile) : '').replace(/'/g, "''");
                 var failOnStderr = (opts && opts.failOnStderr) ? '1' : '0';
                 var timeoutSec = Math.max(5, Math.min(parseInt((opts && opts.scriptTimeout) || 120, 10) || 120, 3600));
+                var nodeNameB64 = (opts && opts.nodeName) ? this.encodeUtf8Base64(String(opts.nodeName)) : '';
+                var nodeIpB64 = (opts && opts.nodeIp) ? this.encodeUtf8Base64(String(opts.nodeIp)) : '';
+                var envSet = '';
+                if (nodeNameB64) envSet += "$env:MD_NODE_NAME=$u.GetString([Convert]::FromBase64String('" + nodeNameB64 + "'));";
+                if (nodeIpB64) envSet += "$env:MD_NODE_IP=$u.GetString([Convert]::FromBase64String('" + nodeIpB64 + "'));";
 
                 return [
-                    "$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$OutputEncoding=$u;$ErrorActionPreference='Stop';",
+                    "$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$OutputEncoding=$u;$ErrorActionPreference='Stop';" + envSet,
                     "$f='" + fullPath + "';$a='" + runArgs + "';$eo='" + expectedOutput + "';$ef='" + expectedFile + "';$fs='" + failOnStderr + "';$to=" + timeoutSec + ";",
                     "$id=\"$PID$(Get-Random)\";$so=\"$env:TEMP\\mdso_$id.log\";$se=\"$env:TEMP\\mdse_$id.log\";$ec=0;$pe=$null;$p=$null;",
                     "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$in='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=''Stop'';try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_.Exception.Message);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($in))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
@@ -3053,8 +3490,13 @@ module.exports = function (parent) {
                 var expectedFile = (opts && opts.expectedFile ? String(opts.expectedFile) : '').replace(/'/g, "'\\''");
                 var failOnStderr = !!(opts && opts.failOnStderr);
                 var timeoutSec = Math.max(5, Math.min(parseInt((opts && opts.scriptTimeout) || 120, 10) || 120, 3600));
+                var nodeName = (opts && opts.nodeName) ? String(opts.nodeName).replace(/\0/g, '').replace(/'/g, "'\\''") : '';
+                var nodeIp = (opts && opts.nodeIp) ? String(opts.nodeIp).replace(/\0/g, '').replace(/'/g, "'\\''") : '';
 
-                var parts = [
+                var parts = [];
+                if (nodeName) parts.push("export MD_NODE_NAME='" + nodeName + "';");
+                if (nodeIp) parts.push("export MD_NODE_IP='" + nodeIp + "';");
+                parts.push(
                     "md_so=\"/tmp/mdso_$$.log\"; md_se=\"/tmp/mdse_$$.log\";",
                     "chmod +x '" + fullPath + "' 2>/dev/null;",
                     "if command -v timeout >/dev/null 2>&1; then timeout " + timeoutSec + " '" + fullPath + "'" + (runArgs ? (' ' + runArgs) : '') + " >\"$md_so\" 2>\"$md_se\"; else '" + fullPath + "'" + (runArgs ? (' ' + runArgs) : '') + " >\"$md_so\" 2>\"$md_se\"; fi;",
@@ -3063,7 +3505,7 @@ module.exports = function (parent) {
                     "if [ -n \"$md_custom\" ]; then rm -f \"$md_so\" \"$md_se\"; printf '\\n%s\\n' \"$md_custom\"; else",
                     "  md_ok=true; md_st=\"installed\"; md_fv=false;",
                     "  if [ \"$md_ec\" -ne 0 ]; then md_ok=false; md_st=\"failed\"; fi;"
-                ];
+                );
 
                 if (expectedOutput) {
                     var regexMatch = expectedOutput.match(/^\/(.+)\/([a-z]*)$/);
@@ -3130,7 +3572,9 @@ module.exports = function (parent) {
                             expectedOutput: job.expectedOutput || '',
                             expectedFile: job.expectedFile || '',
                             failOnStderr: !!job.failOnStderr,
-                            scriptTimeout: job.scriptTimeout || 120
+                            scriptTimeout: job.scriptTimeout || 120,
+                            nodeName: node.name || '',
+                            nodeIp: node.ip || ''
                         })
                         : self.buildWindowsInstallWrapperScript({
                             fullPath: target.fullPath,
@@ -3147,7 +3591,9 @@ module.exports = function (parent) {
                         expectedOutput: job.expectedOutput || '',
                         expectedFile: job.expectedFile || '',
                         failOnStderr: !!job.failOnStderr,
-                        scriptTimeout: job.scriptTimeout || 120
+                        scriptTimeout: job.scriptTimeout || 120,
+                        nodeName: node.name || '',
+                        nodeIp: node.ip || ''
                     });
                 } else {
                     var quotedPath = "'" + target.fullPath.replace(/'/g, "'\\''") + "'";
