@@ -35,7 +35,7 @@
 | Этап | Версия | Краткое содержание | Статус | Коммит / Дата |
 | :--- | :---: | :--- | :---: | :---: |
 | **Этап 1** | `v2.6.0` | Автономный Linux тест-стенд, фикс багов `expectedName` и `Повторить неудачные`, пропуск лишних вызовов LLM, безопасный remediation | ✅ DONE | `develop` / 2026-12-28 |
-| **Этап 2** | `v2.7.0` | Режим «Выполнение скрипта» (`.ps1`/`.bat`/`.sh`), честный статус успеха (`exit_code` + `expectedOutput`), полный сбор `stdout`/`stderr`, экспорт CSV | ⏳ PENDING | — |
+| **Этап 2** | `v2.7.0` | Режим «Выполнение скрипта» (`.ps1`/`.bat`/`.sh`), честный статус успеха (`exit_code` + `expectedOutput`), полный сбор `stdout`/`stderr`, экспорт CSV | ✅ DONE | `develop` / 2026-12-28 |
 | **Этап 3** | `v2.8.0` | Встроенный редактор скриптов (UTF-8 BOM для PS 5.1), серверная библиотека шаблонов `scripts.json`, переменные узла | ⏳ PENDING | — |
 | **Этап 4** | `v2.9.0` | Многофайловые `.zip`-дистрибутивы (парсинг ZIP в JS + распаковка), Pre-flight проверки до закачки, тестовая волна Canary | ⏳ PENDING | — |
 | **Этап 5** | `v3.0.0` | Закрытие уязвимостей HTTP API, перенос очереди и раздачи файлов на сервер, автодосылка на оффлайн-ПК (`hook_agentCoreIsStable`) | ⏳ PENDING | — |
@@ -100,13 +100,13 @@
    - Добавить кнопку **«📊 Выгрузить результаты в CSV (Excel)»** (UTF-8 с BOM `\uFEFF`, разделитель `;`: `Компьютер;IP;Статус;Код выхода;Вывод скрипта;Тег;Попыток`).
 
 ### ✅ Обязательная проверка Этапа 2 (Gate 2)
-- [ ] Проходят все тесты Gate 1.
-- [ ] Автотест: `.ps1` и `.bat`/`.cmd` во всех 3 путях (`buildWindowsScriptWrapperScript`, `runNativeFile`, `dispatchNodeDeploy`) вызываются через `powershell.exe` / `cmd.exe`, а не `Start-Process` напрямую на файл скрипта; аргументы скрипта и `runAsUser` (`0` / `1`) передаются корректно.
-- [ ] Автотест: при `exit_code = 0` вывод `stdout` сохраняется в карточке узла; при несовпадении `expectedOutput` узел получает `failed` даже с `exit_code = 0`; кастомный `RESULT_JSON` из скрипта имеет приоритет.
-- [ ] Автотест: при ошибке `.ps1` функция `webSearchSilentArgs` не вызывается (`0` запросов), альтернативные ключи `/S` не предлагаются.
-- [ ] Автотест: реальное исполнение Linux `.sh`-раннера через `/bin/sh` с кириллицей, `expectedOutput`, успешным и аварийным кодами выхода.
-- [ ] Автотест: CSV-экспорт содержит BOM `\uFEFF` и корректно экранирует `;`, `"` и многострочный вывод.
-- [ ] Длина команды скрипт-враппера `< 6000` символов, `validatePowerShellScript` проходит.
+- [x] Проходят все тесты Gate 1.
+- [x] Автотест: `.ps1` и `.bat`/`.cmd` во всех 3 путях (`buildWindowsScriptWrapperScript`, `runNativeFile`, `dispatchNodeDeploy`) вызываются через `powershell.exe` / `cmd.exe`, а не `Start-Process` напрямую на файл скрипта; аргументы скрипта и `runAsUser` (`0` / `1`) передаются корректно.
+- [x] Автотест: при `exit_code = 0` вывод `stdout` сохраняется в карточке узла; при несовпадении `expectedOutput` узел получает `failed` даже с `exit_code = 0`; кастомный `RESULT_JSON` из скрипта имеет приоритет.
+- [x] Автотест: при ошибке `.ps1` функция `webSearchSilentArgs` не вызывается (`0` запросов), альтернативные ключи `/S` не предлагаются.
+- [x] Автотест: реальное исполнение Linux `.sh`-раннера через `/bin/sh` с кириллицей, `expectedOutput`, успешным и аварийным кодами выхода.
+- [x] Автотест: CSV-экспорт содержит BOM `\uFEFF` и корректно экранирует `;`, `"` и многострочный вывод.
+- [x] Длина команды скрипт-враппера `< 6000` символов, `validatePowerShellScript` проходит.
 
 ---
 
@@ -188,3 +188,4 @@
 
 - **Подготовка плана:** Репозиторий склонирован в `/home/sokol/Work/MeshCentral-MultiDeploy`, создана локальная ветка `develop`, добавлен `PLAN.md`. Готово к Этапу 1.
 - **Этап 1 (`v2.6.0`, 2026-12-28):** Выполнены все задачи Этапа 1. Поднят оффлайн мок HTTP-сервер (`127.0.0.1:0`) и статический валидатор `validatePowerShellScript` в `tests/test-ai-agent.js`, добавлен `npm test` в `package.json`. Исправлены: логика `Uninstall` (`expectedName` + `expectedVersion`, код `1641`), `retryFailedCurrentJob` для ИИ-Агента, пропуск вызовов LLM при `status: 'installed'`/`'installed_reboot_required'`, кэш `job.verifiedWorkingArgs` и безопасный `applyAiRemediation` (`remediation_action` + `reply: true` / `responseid`). Все 19 автотестов прошли (длина EXE-враппера `7322` символов `< 7500`). Готово к Этапу 2.
+- **Этап 2 (`v2.7.0`, 2026-12-28):** Выполнены все задачи Этапа 2. Добавлен режим `job.mode = 'install' | 'script'` с автопереключением для `.ps1`/`.bat`/`.cmd`/`.sh`, очищены системные флаги в `onAiPresetChange` и `inspectLocalInstallerSignature`, добавлены `runAsUser`, `scriptTimeout`, `expectedOutput` и `failOnStderr`. Реализованы `buildWindowsScriptWrapperScript` (`cmdLength = 5858 < 6000`), `buildLinuxScriptWrapperCommand` (проверено реальным `/bin/sh`), исправлены `runNativeFile` и `dispatchNodeDeploy`, добавлен сбор `stdout`/`stderr` в `log_tail` и экспорт в CSV с UTF-8 BOM (`\uFEFF`) и `;`. В режиме скрипта отключены опрос `Uninstall`, `webSearchSilentArgs` и перебор ключей установки. Все 24 автотеста (`npm test`) прошли на 100%. Готово к Этапу 3.

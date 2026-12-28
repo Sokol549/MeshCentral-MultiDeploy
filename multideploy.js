@@ -366,6 +366,7 @@ module.exports = function (parent) {
                         destPath: params.destPath || '',
                         runAfter: !!params.runAfter,
                         runArgs: params.runArgs || '',
+                        runAsUser: params.runAsUser ? 1 : 0,
                         overwrite: params.overwrite !== false,
                         startTime: Date.now(),
                         endTime: null,
@@ -806,6 +807,7 @@ module.exports = function (parent) {
         var reportUrl = serverUrl + '/plugin/multideploy/report';
         var runAfter = job.runAfter ? '1' : '0';
         var runArgs = (job.runArgs || '').replace(/'/g, "''");
+        var runAsUser = job.runAsUser ? 1 : 0;
 
         var cmdString = '';
 
@@ -822,7 +824,17 @@ module.exports = function (parent) {
                 "  $wc.DownloadFile('" + downloadUrl + "', $dest);",
                 "  $ec = 0;",
                 "  if ('" + runAfter + "' -eq '1') {",
-                "    $p = Start-Process -FilePath $dest -ArgumentList '" + runArgs + "' -Wait -PassThru -WindowStyle Hidden;",
+                "    $dl = $dest.ToLower();",
+                "    $ra = '" + runArgs + "';",
+                "    if ($dl.EndsWith('.ps1')) {",
+                "      $psArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $dest + '\"' + $(if ($ra) { ' ' + $ra } else { '' });",
+                "      $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -Wait -PassThru -WindowStyle Hidden;",
+                "    } elseif ($dl.EndsWith('.bat') -or $dl.EndsWith('.cmd')) {",
+                "      $cmdArgs = '/d /s /c \"\"' + $dest + '\"' + $(if ($ra) { ' ' + $ra } else { '' }) + '\"';",
+                "      $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdArgs -Wait -PassThru -WindowStyle Hidden;",
+                "    } else {",
+                "      $p = if ($ra) { Start-Process -FilePath $dest -ArgumentList $ra -Wait -PassThru -WindowStyle Hidden } else { Start-Process -FilePath $dest -Wait -PassThru -WindowStyle Hidden };",
+                "    }",
                 "    $ec = $p.ExitCode;",
                 "  };",
                 "  $payload = @{ job = '" + job.jobId + "'; node = '" + nodeId + "'; status = 'completed'; exitCode = $ec; bytes = (Get-Item $dest).Length } | ConvertTo-Json;",
@@ -857,7 +869,7 @@ module.exports = function (parent) {
             var msg = JSON.stringify({
                 action: 'runcommands',
                 cmds: cmdString,
-                runAsUser: 0
+                runAsUser: runAsUser
             });
             agent.send(msg);
         } catch (e) {
@@ -1712,7 +1724,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.6.0</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v2.7.0</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -1833,26 +1845,32 @@ module.exports = function (parent) {
                     </div>
 
                     <div class="md-card" style="border-left: 4px solid #a855f7;">
-                        <div class="md-section-title" style="color: #a855f7;">📦 2. ВЫБОР ФАЙЛА ДЛЯ РАЗВЁРТЫВАНИЯ</div>
+                        <div class="md-section-title" style="color: #a855f7; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                            <span>📦 2. ВЫБОР ФАЙЛА И РЕЖИМА ЗАДАЧИ</span>
+                            <div style="display: flex; gap: 6px;">
+                                <button type="button" id="md-mode-btn-install" class="md-btn md-btn-ai" style="font-size: 12px; padding: 5px 12px;" onclick="window.MultiDeployPlugin.setAiMode('install')">📦 Установка ПО</button>
+                                <button type="button" id="md-mode-btn-script" class="md-btn md-btn-secondary" style="font-size: 12px; padding: 5px 12px;" onclick="window.MultiDeployPlugin.setAiMode('script')">📜 Выполнение скрипта</button>
+                            </div>
+                        </div>
                         <div class="md-dropzone" id="md-dropzone" onclick="document.getElementById('md-file-input').click()">
                             <input type="file" id="md-file-input" style="display: none;" onchange="window.MultiDeployPlugin.handleAiFileSelect(this.files)">
                             <div id="md-file-info">
                                 <div style="font-size: 24px; margin-bottom: 6px;">📂</div>
-                                <div style="font-weight: 500;">Нажмите или перетащите установочный файл сюда</div>
-                                <div style="font-size: 12px; color: #64748b; margin-top: 4px;">.msi, .exe, .bat, .cmd, .ps1, .zip и любые дистрибутивы</div>
+                                <div style="font-weight: 500;">Нажмите или перетащите файл сюда</div>
+                                <div style="font-size: 12px; color: #64748b; margin-top: 4px;">.msi, .exe, .ps1, .bat, .cmd, .sh, .zip и любые дистрибутивы</div>
                             </div>
                         </div>
                     </div>
 
                     <div class="md-card" style="border-left: 4px solid #10b981;">
                         <div class="md-section-title" style="color: #10b981; display: flex; justify-content: space-between; align-items: center;">
-                            <span>⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</span>
+                            <span id="md-ai-params-title">⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ</span>
                             <button class="md-btn md-btn-ai" id="md-ai-detect-btn" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.suggestInstallParams(null, true)">
                                 🤖 Подобрать ключи ИИ
                             </button>
                         </div>
                         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
-                            <div>
+                            <div id="md-ai-preset-wrap">
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Шаблон тихой установки:</label>
                                 <select id="md-ai-preset" class="md-select" style="width: 100%;" onchange="window.MultiDeployPlugin.onAiPresetChange(this.value)">
                                     <option value="msi">MSI установщик (/qn /norestart)</option>
@@ -1861,13 +1879,13 @@ module.exports = function (parent) {
                                     <option value="installshield">InstallShield (/s /v&quot;/qn&quot;)</option>
                                     <option value="wix">WiX / Microsoft (/quiet /norestart)</option>
                                     <option value="7z">7-Zip SFX (-y)</option>
-                                    <option value="ps1">PowerShell скрипт (-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden)</option>
-                                    <option value="cmd">Batch / CMD скрипт (/C)</option>
+                                    <option value="ps1">PowerShell скрипт (.ps1)</option>
+                                    <option value="cmd">Batch / CMD скрипт (.bat/.cmd)</option>
                                     <option value="custom">Пользовательские параметры...</option>
                                 </select>
                             </div>
                             <div>
-                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ключи тихой установки (аргументы):</label>
+                                <label id="md-ai-args-label" style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ключи тихой установки (аргументы):</label>
                                 <input type="text" id="md-ai-run-args" class="md-input" style="width: 95%;" value="/qn /norestart" oninput="this.dataset.userEdited='1'" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             </div>
                             <div>
@@ -1884,18 +1902,39 @@ module.exports = function (parent) {
                                     <option value="10">10</option>
                                 </select>
                             </div>
-                            <div>
+                            <div id="md-ai-expected-name-wrap">
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ожидаемое имя в реестре (опционально):</label>
                                 <input type="text" id="md-ai-expected-name" class="md-input" style="width: 95%;" placeholder="Например: Dahua Zabbix Monitor" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             </div>
-                            <div>
+                            <div id="md-ai-expected-version-wrap">
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ожидаемая версия в реестре (опционально):</label>
                                 <input type="text" id="md-ai-expected-version" class="md-input" style="width: 95%;" placeholder="Например: 8.3.25" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            </div>
+                            <div id="md-ai-run-as-wrap" style="display: none;">
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Контекст выполнения:</label>
+                                <select id="md-ai-run-as-user" class="md-select" style="width: 100%;">
+                                    <option value="0" selected>SYSTEM (от имени системы)</option>
+                                    <option value="1">Активный пользователь (текущая сессия)</option>
+                                </select>
+                            </div>
+                            <div id="md-ai-script-timeout-wrap" style="display: none;">
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Таймаут скрипта (сек):</label>
+                                <input type="number" id="md-ai-script-timeout" class="md-input" style="width: 95%;" value="120" min="5" max="3600" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
+                            </div>
+                            <div id="md-ai-expected-output-wrap" style="display: none;">
+                                <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ожидаемый текст в выводе (опционально):</label>
+                                <input type="text" id="md-ai-expected-output" class="md-input" style="width: 95%;" placeholder="Текст или /regex/ в stdout" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             </div>
                             <div>
                                 <label style="font-size: 12px; color: #94a3b8; display: block; margin-bottom: 4px;">Ожидаемый файл на диске (опционально):</label>
                                 <input type="text" id="md-ai-expected-file" class="md-input" style="width: 95%;" placeholder="Например: C:\\zabbix\\dahua\\dahua_monitor.exe" onclick="event.stopPropagation(); this.focus();" onkeydown="event.stopPropagation();" onkeypress="event.stopPropagation();" onkeyup="event.stopPropagation();">
                             </div>
+                        </div>
+                        <div id="md-ai-fail-stderr-wrap" style="display: none; margin-bottom: 10px;">
+                            <label style="cursor: pointer; display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1;">
+                                <input type="checkbox" id="md-ai-fail-on-stderr" style="width: 15px; height: 15px;">
+                                <span>Считать ошибкой непустой <code>stderr</code></span>
+                            </label>
                         </div>
                         <div id="md-ai-detect-status" style="display: none; font-size: 12px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; color: #cbd5e1;"></div>
                     </div>
@@ -1933,7 +1972,7 @@ module.exports = function (parent) {
                                 </label>
                             </div>
 
-                            <div style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
+                            <div id="md-ai-upgrade-mode-wrap" style="background: #0f172a; padding: 10px 14px; border-radius: 6px; border: 1px solid #334155;">
                                 <label style="cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;">
                                     <input type="checkbox" id="md-ai-upgrade-mode" style="width: 16px; height: 16px;">
                                     <span><strong>Режим обновления поверх старой версии</strong> (при конфликте версий / коде 1638 — удалять старую версию или принудительно переустанавливать)</span>
@@ -2046,6 +2085,37 @@ module.exports = function (parent) {
                 }
             },
 
+            setAiMode: function (mode) {
+                var m = (mode === 'script') ? 'script' : 'install';
+                this.aiMode = m;
+                var btnInst = document.getElementById('md-mode-btn-install');
+                var btnScr = document.getElementById('md-mode-btn-script');
+                if (btnInst) btnInst.className = (m === 'install') ? 'md-btn md-btn-ai' : 'md-btn md-btn-secondary';
+                if (btnScr) btnScr.className = (m === 'script') ? 'md-btn md-btn-ai' : 'md-btn md-btn-secondary';
+
+                var isScript = (m === 'script');
+                var showHide = function (id, show) {
+                    var el = document.getElementById(id);
+                    if (el) el.style.display = show ? '' : 'none';
+                };
+                showHide('md-ai-preset-wrap', !isScript);
+                showHide('md-ai-detect-btn', !isScript);
+                showHide('md-ai-expected-name-wrap', !isScript);
+                showHide('md-ai-expected-version-wrap', !isScript);
+                showHide('md-ai-upgrade-mode-wrap', !isScript);
+                showHide('md-ai-run-as-wrap', isScript);
+                showHide('md-ai-script-timeout-wrap', isScript);
+                showHide('md-ai-expected-output-wrap', isScript);
+                showHide('md-ai-fail-stderr-wrap', isScript);
+
+                var titleEl = document.getElementById('md-ai-params-title');
+                if (titleEl) titleEl.innerText = isScript ? '⚙️ 3. ПАРАМЕТРЫ ВЫПОЛНЕНИЯ СКРИПТА' : '⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ';
+                var argsLbl = document.getElementById('md-ai-args-label');
+                if (argsLbl) argsLbl.innerText = isScript ? 'Аргументы скрипта (опционально):' : 'Ключи тихой установки (аргументы):';
+                var startBtn = document.getElementById('md-ai-start-btn');
+                if (startBtn) startBtn.innerText = isScript ? '📜 Запустить скрипт на компьютерах' : '🤖 Запустить ИИ-Агента развёртывания';
+            },
+
             onAiPresetChange: function (val) {
                 var argsEl = document.getElementById('md-ai-run-args');
                 if (!argsEl) return;
@@ -2056,17 +2126,18 @@ module.exports = function (parent) {
                 else if (val === 'installshield') argsEl.value = '/s /v"/qn"';
                 else if (val === 'wix') argsEl.value = '/quiet /norestart';
                 else if (val === '7z') argsEl.value = '-y';
-                else if (val === 'ps1') argsEl.value = '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden';
-                else if (val === 'cmd') argsEl.value = '/C';
+                else if (val === 'ps1') argsEl.value = '';
+                else if (val === 'cmd') argsEl.value = '';
                 else if (val === 'custom') argsEl.value = '';
             },
 
             inspectLocalInstallerSignature: function (file) {
                 return new Promise(function (resolve) {
                     var lower = (file.name || '').toLowerCase();
-                    if (lower.endsWith('.msi')) return resolve({ preset: 'msi', args: '/qn /norestart', hint: 'Windows Installer (.msi)' });
-                    if (lower.endsWith('.ps1')) return resolve({ preset: 'ps1', args: '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden', hint: 'PowerShell скрипт (.ps1)' });
-                    if (lower.endsWith('.bat') || lower.endsWith('.cmd')) return resolve({ preset: 'cmd', args: '/C', hint: 'Пакетный файл (.bat/.cmd)' });
+                    if (lower.endsWith('.msi')) return resolve({ preset: 'msi', args: '/qn /norestart', hint: 'Windows Installer (.msi)', mode: 'install' });
+                    if (lower.endsWith('.ps1')) return resolve({ preset: 'ps1', args: '', hint: 'PowerShell скрипт (.ps1)', mode: 'script' });
+                    if (lower.endsWith('.bat') || lower.endsWith('.cmd')) return resolve({ preset: 'cmd', args: '', hint: 'Пакетный файл (.bat/.cmd)', mode: 'script' });
+                    if (lower.endsWith('.sh')) return resolve({ preset: 'custom', args: '', hint: 'Shell скрипт (.sh)', mode: 'script' });
 
                     if (!file.slice || typeof FileReader === 'undefined') return resolve(null);
 
@@ -2253,8 +2324,10 @@ module.exports = function (parent) {
 
                 var argsEl = document.getElementById('md-ai-run-args');
                 var presetEl = document.getElementById('md-ai-preset');
+                var lower = file.name.toLowerCase();
+                var isScriptFile = lower.endsWith('.ps1') || lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.sh');
+                self.setAiMode(isScriptFile ? 'script' : 'install');
                 if (presetEl && (!argsEl || argsEl.dataset.userEdited !== '1')) {
-                    var lower = file.name.toLowerCase();
                     if (lower.endsWith('.msi')) {
                         presetEl.value = 'msi';
                         self.onAiPresetChange('msi');
@@ -2264,6 +2337,9 @@ module.exports = function (parent) {
                     } else if (lower.endsWith('.bat') || lower.endsWith('.cmd')) {
                         presetEl.value = 'cmd';
                         self.onAiPresetChange('cmd');
+                    } else if (lower.endsWith('.sh')) {
+                        presetEl.value = 'custom';
+                        self.onAiPresetChange('custom');
                     }
                 }
             },
@@ -2469,10 +2545,16 @@ module.exports = function (parent) {
                 var autoClean = document.getElementById('md-ai-autoclean').checked;
                 var upgradeMode = !!(document.getElementById('md-ai-upgrade-mode') && document.getElementById('md-ai-upgrade-mode').checked);
                 var concurrency = parseInt(document.getElementById('md-ai-concurrency').value) || 3;
+                var mode = (self.aiMode === 'script') ? 'script' : 'install';
+                var runAsUser = (document.getElementById('md-ai-run-as-user') ? parseInt(document.getElementById('md-ai-run-as-user').value, 10) : 0) || 0;
+                var scriptTimeout = (document.getElementById('md-ai-script-timeout') ? parseInt(document.getElementById('md-ai-script-timeout').value, 10) : 120) || 120;
+                var expectedOutput = (document.getElementById('md-ai-expected-output') ? document.getElementById('md-ai-expected-output').value : '').trim();
+                var failOnStderr = !!(document.getElementById('md-ai-fail-on-stderr') && document.getElementById('md-ai-fail-on-stderr').checked);
 
                 var job = {
                     jobId: 'ai_' + Date.now(),
                     isAiAgent: true,
+                    mode: mode,
                     startTime: Date.now(),
                     files: self.uploadedFiles || [self.uploadedFile.file],
                     fileIndex: 0,
@@ -2482,9 +2564,13 @@ module.exports = function (parent) {
                     destPath: destPath,
                     runAfter: true,
                     runArgs: runArgs,
+                    runAsUser: runAsUser ? 1 : 0,
+                    scriptTimeout: Math.max(5, Math.min(scriptTimeout, 3600)),
                     expectedName: expectedName,
                     expectedVersion: expectedVersion,
                     expectedFile: expectedFile,
+                    expectedOutput: expectedOutput,
+                    failOnStderr: failOnStderr,
                     detectedSignature: self.detectedFileSignature || null,
                     webSearchResults: null,
                     tag: tag,
@@ -2628,8 +2714,11 @@ module.exports = function (parent) {
                             node.progress = 100;
                             node.bytesTransferred = job.fileSize;
                             node.status = 'running';
-                            node.stageText = '⚙️ Установка и проверка реестра (' + (argsToUse || 'silent') + ')...';
-                            self.addAiLog(node, '⚙️ Запуск PowerShell-враппера: ' + job.fileName + (argsToUse ? (' ' + argsToUse) : ''));
+                            var isScript = (job.mode === 'script');
+                            node.stageText = isScript
+                                ? ('📜 Выполнение скрипта (' + (argsToUse || 'без аргументов') + ')...')
+                                : ('⚙️ Установка и проверка реестра (' + (argsToUse || 'silent') + ')...');
+                            self.addAiLog(node, (isScript ? '📜 Запуск скрипт-враппера: ' : '⚙️ Запуск PowerShell-враппера: ') + job.fileName + (argsToUse ? (' ' + argsToUse) : ''));
                             self.updateMonitorUI(job);
                             return self.runAiInstallWrapper(job, nodeId, argsToUse);
                         })
@@ -2637,6 +2726,9 @@ module.exports = function (parent) {
                             if (job.cancelled) throw new Error('Отменено');
                             node.wrapperResult = wrapperResult;
                             node.exitCode = wrapperResult ? wrapperResult.exit_code : null;
+                            if (wrapperResult && wrapperResult.log_tail !== undefined && wrapperResult.log_tail !== null) {
+                                node.scriptOutput = String(wrapperResult.log_tail);
+                            }
 
                             if (!wrapperResult) {
                                 throw new Error('Враппер не вернул RESULT_JSON');
@@ -2651,21 +2743,34 @@ module.exports = function (parent) {
                                 (wrapperResult.file_verified ? ', file_verified=true' : '')
                             );
                             if (wrapperResult.log_tail) {
-                                self.addAiLog(node, '📄 Хвост лога:\n' + wrapperResult.log_tail);
+                                self.addAiLog(node, (job.mode === 'script' ? '📄 Вывод скрипта:\n' : '📄 Хвост лога:\n') + wrapperResult.log_tail);
                             }
 
                             if (wrapperResult.status === 'installed' || wrapperResult.status === 'installed_reboot_required') {
                                 var isReboot = wrapperResult.status === 'installed_reboot_required' || wrapperResult.exit_code === 3010 || wrapperResult.exit_code === 1641;
-                                var localVerdict = {
-                                    summary: isReboot
-                                        ? ('Установлено (требуется перезагрузка, код ' + wrapperResult.exit_code + '): ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : ''))
-                                        : ('Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')'),
-                                    root_cause: null,
-                                    decision: null,
-                                    alternative_args: null,
-                                    remediation_action: null,
-                                    recommendation: isReboot ? 'Перезагрузите компьютер для завершения установки.' : null
-                                };
+                                var localVerdict;
+                                if (job.mode === 'script') {
+                                    var outPreview = wrapperResult.log_tail ? String(wrapperResult.log_tail).trim().slice(0, 140) : '';
+                                    localVerdict = {
+                                        summary: 'Скрипт выполнен (код ' + wrapperResult.exit_code + ')' + (outPreview ? (': ' + outPreview) : ''),
+                                        root_cause: null,
+                                        decision: null,
+                                        alternative_args: null,
+                                        remediation_action: null,
+                                        recommendation: null
+                                    };
+                                } else {
+                                    localVerdict = {
+                                        summary: isReboot
+                                            ? ('Установлено (требуется перезагрузка, код ' + wrapperResult.exit_code + '): ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : ''))
+                                            : ('Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')'),
+                                        root_cause: null,
+                                        decision: null,
+                                        alternative_args: null,
+                                        remediation_action: null,
+                                        recommendation: isReboot ? 'Перезагрузите компьютер для завершения установки.' : null
+                                    };
+                                }
                                 return Promise.resolve(localVerdict);
                             }
 
@@ -2742,22 +2847,28 @@ module.exports = function (parent) {
                             });
 
                             var aiDecision = (verdict && verdict.decision) ? verdict.decision : '';
-                            if (!aiDecision && verdict && (verdict.root_cause === 'prerequisite' || verdict.root_cause === 'permissions' || verdict.root_cause === 'antivirus' || (verdict.root_cause === 'already_installed' && !job.upgradeMode))) {
-                                aiDecision = 'stop_fail';
-                            }
-                            if (job.upgradeMode && (w.exit_code === 1638 || (verdict && verdict.root_cause === 'already_installed')) && aiDecision === 'stop_fail') {
-                                aiDecision = (verdict && verdict.alternative_args) ? 'retry_new_args' : 'retry_same_args';
+                            if (job.mode === 'script') {
+                                aiDecision = (aiDecision === 'retry_same_args' && verdict && verdict.remediation_action) ? 'retry_same_args' : 'stop_fail';
+                            } else {
+                                if (!aiDecision && verdict && (verdict.root_cause === 'prerequisite' || verdict.root_cause === 'permissions' || verdict.root_cause === 'antivirus' || (verdict.root_cause === 'already_installed' && !job.upgradeMode))) {
+                                    aiDecision = 'stop_fail';
+                                }
+                                if (job.upgradeMode && (w.exit_code === 1638 || (verdict && verdict.root_cause === 'already_installed')) && aiDecision === 'stop_fail') {
+                                    aiDecision = (verdict && verdict.alternative_args) ? 'retry_new_args' : 'retry_same_args';
+                                }
                             }
 
                             if (aiDecision === 'stop_fail') {
-                                self.addAiLog(node, '🛑 ИИ-Агент остановил повторные попытки: причина не устраняется сменой ключей (' + (verdict.root_cause || 'external') + ').');
+                                self.addAiLog(node, job.mode === 'script'
+                                    ? ('🛑 Выполнение скрипта остановлено (код ' + w.exit_code + '). Подбор ключей установки в режиме скрипта отключён.')
+                                    : ('🛑 ИИ-Агент остановил повторные попытки: причина не устраняется сменой ключей (' + (verdict.root_cause || 'external') + ').'));
                             } else if (job.selfHeal && node.attempts < maxAttempts) {
                                 node.status = 'remediating';
                                 if (aiDecision === 'retry_same_args') {
                                     node.currentArgs = argsToUse;
                                     self.addAiLog(node, '🔁 ИИ-Агент решил повторить с теми же параметрами после подготовки узла: "' + argsToUse + '"');
                                 } else {
-                                    var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature, job.upgradeMode, w.exit_code);
+                                    var altArgs = self.getNextAlternativeSilentArgs(job.fileName, argsToUse, node.attempts, verdict, node.triedArgs, job.detectedSignature, job.upgradeMode, w.exit_code, job.mode);
                                     if (altArgs !== null && altArgs !== argsToUse) {
                                         node.currentArgs = altArgs;
                                         self.addAiLog(node, '🛠️ Смена тихих ключей для следующей попытки: "' + argsToUse + '" → "' + altArgs + '"');
@@ -2782,8 +2893,8 @@ module.exports = function (parent) {
                             }
 
                             node.status = 'failed';
-                            node.stageText = '❌ Установка не подтверждена (код ' + w.exit_code + ')';
-                            node.error = 'exit_code=' + w.exit_code + '; ' + (verdict.summary || 'Не найдено в реестре') + (w.log_tail ? (' | Лог: ' + w.log_tail) : '');
+                            node.stageText = (job.mode === 'script' ? '❌ Ошибка скрипта (код ' : '❌ Установка не подтверждена (код ') + w.exit_code + ')';
+                            node.error = 'exit_code=' + w.exit_code + '; ' + (verdict.summary || (job.mode === 'script' ? 'Ошибка выполнения скрипта' : 'Не найдено в реестре')) + (w.log_tail ? (' | Лог: ' + w.log_tail) : '');
                             self.addAiLog(node, '❌ Все ' + node.attempts + ' попытки исчерпаны. Диагностика: ' + node.error);
                         })
                         .catch(function (err) {
@@ -2867,8 +2978,13 @@ module.exports = function (parent) {
                 return p.then(function () {
                     node.status = 'completed';
                     node.progress = 100;
-                    node.stageText = (rebootRequired ? '🔄 Установлено (требуется перезагрузка)' : '✅ Успешно установлено') + (node.tagAdded ? ' (тег присвоен)' : '');
-                    self.addAiLog(node, rebootRequired ? '🎉 Завершено! ПО установлено, требуется перезагрузка ПК.' : '🎉 Завершено успешно! ПО установлено.');
+                    if (job.mode === 'script') {
+                        node.stageText = '✅ Скрипт выполнен' + (node.tagAdded ? ' (тег присвоен)' : '');
+                        self.addAiLog(node, '🎉 Завершено успешно! Скрипт выполнен.');
+                    } else {
+                        node.stageText = (rebootRequired ? '🔄 Установлено (требуется перезагрузка)' : '✅ Успешно установлено') + (node.tagAdded ? ' (тег присвоен)' : '');
+                        self.addAiLog(node, rebootRequired ? '🎉 Завершено! ПО установлено, требуется перезагрузка ПК.' : '🎉 Завершено успешно! ПО установлено.');
+                    }
                 });
             },
 
@@ -2905,6 +3021,80 @@ module.exports = function (parent) {
                 ].join('');
             },
 
+            buildWindowsScriptWrapperScript: function (opts) {
+                var fullPath = (opts && opts.fullPath ? String(opts.fullPath) : '').replace(/'/g, "''");
+                var runArgs = (opts && opts.runArgs ? String(opts.runArgs) : '').replace(/'/g, "''");
+                var expectedOutput = (opts && opts.expectedOutput ? String(opts.expectedOutput) : '').replace(/'/g, "''");
+                var expectedFile = (opts && opts.expectedFile ? String(opts.expectedFile) : '').replace(/'/g, "''");
+                var failOnStderr = (opts && opts.failOnStderr) ? '1' : '0';
+                var timeoutSec = Math.max(5, Math.min(parseInt((opts && opts.scriptTimeout) || 120, 10) || 120, 3600));
+
+                return [
+                    "$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$OutputEncoding=$u;$ErrorActionPreference='Stop';",
+                    "$f='" + fullPath + "';$a='" + runArgs + "';$eo='" + expectedOutput + "';$ef='" + expectedFile + "';$fs='" + failOnStderr + "';$to=" + timeoutSec + ";",
+                    "$id=\"$PID$(Get-Random)\";$so=\"$env:TEMP\\mdso_$id.log\";$se=\"$env:TEMP\\mdse_$id.log\";$ec=0;$pe=$null;$p=$null;",
+                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$in='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=''Stop'';try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_.Exception.Message);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($in))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "function r($x){if(Test-Path $x){[IO.File]::ReadAllText($x,$u)}else{''}};$ot=r $so;$et=r $se;rm $so,$se -Force -EA 0;",
+                    "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){Write-Output ('RESULT_JSON:'+$matches[1]);exit 0};",
+                    "$ok=($ec -eq 0);$fv=$false;",
+                    "if($ok -and $eo){if($eo -match '^/(.+)/([a-z]*)$'){if($ot -notmatch $matches[1]){$ok=$false}}elseif($ot.IndexOf($eo,5) -lt 0){$ok=$false}};",
+                    "if($ef){$fv=Test-Path -LP $ef;if(-not $fv){$ok=$false}};",
+                    "if($fs -eq '1' -and $et.Trim()){$ok=$false};",
+                    "$pt=@();if($ot.Trim()){$pt+=$ot.Trim()};if($et.Trim()){$pt+=('[STDERR] '+$et.Trim())}elseif($pe){$pt+=$pe};$lt=$pt -join \"`n\";if($lt.Length -gt 1500){$lt=$lt.Substring($lt.Length-1500)};",
+                    "$st=if($ok){'installed'}else{'failed'};",
+                    "Write-Output ('RESULT_JSON:'+([ordered]@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$null;app_version=$null;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress))"
+                ].join('');
+            },
+
+            buildLinuxScriptWrapperCommand: function (opts) {
+                var fullPath = (opts && opts.fullPath ? String(opts.fullPath) : '').replace(/'/g, "'\\''");
+                var runArgs = opts && opts.runArgs ? String(opts.runArgs).trim() : '';
+                var expectedOutput = opts && opts.expectedOutput ? String(opts.expectedOutput) : '';
+                var expectedFile = (opts && opts.expectedFile ? String(opts.expectedFile) : '').replace(/'/g, "'\\''");
+                var failOnStderr = !!(opts && opts.failOnStderr);
+                var timeoutSec = Math.max(5, Math.min(parseInt((opts && opts.scriptTimeout) || 120, 10) || 120, 3600));
+
+                var parts = [
+                    "md_so=\"/tmp/mdso_$$.log\"; md_se=\"/tmp/mdse_$$.log\";",
+                    "chmod +x '" + fullPath + "' 2>/dev/null;",
+                    "if command -v timeout >/dev/null 2>&1; then timeout " + timeoutSec + " '" + fullPath + "'" + (runArgs ? (' ' + runArgs) : '') + " >\"$md_so\" 2>\"$md_se\"; else '" + fullPath + "'" + (runArgs ? (' ' + runArgs) : '') + " >\"$md_so\" 2>\"$md_se\"; fi;",
+                    "md_ec=$?;",
+                    "md_custom=$(grep '^RESULT_JSON:' \"$md_so\" 2>/dev/null | tail -n 1);",
+                    "if [ -n \"$md_custom\" ]; then rm -f \"$md_so\" \"$md_se\"; printf '\\n%s\\n' \"$md_custom\"; else",
+                    "  md_ok=true; md_st=\"installed\"; md_fv=false;",
+                    "  if [ \"$md_ec\" -ne 0 ]; then md_ok=false; md_st=\"failed\"; fi;"
+                ];
+
+                if (expectedOutput) {
+                    var regexMatch = expectedOutput.match(/^\/(.+)\/([a-z]*)$/);
+                    if (regexMatch) {
+                        var pat = regexMatch[1].replace(/'/g, "'\\''");
+                        var flags = (regexMatch[2] || '').indexOf('i') !== -1 ? ' -i' : '';
+                        parts.push("  if ! grep -Eq" + flags + " -- '" + pat + "' \"$md_so\" 2>/dev/null; then md_ok=false; md_st=\"failed\"; fi;");
+                    } else {
+                        var safeEo = expectedOutput.replace(/'/g, "'\\''");
+                        parts.push("  if ! grep -Fq -- '" + safeEo + "' \"$md_so\" 2>/dev/null; then md_ok=false; md_st=\"failed\"; fi;");
+                    }
+                }
+
+                if (expectedFile) {
+                    parts.push("  if [ -e '" + expectedFile + "' ]; then md_fv=true; else md_ok=false; md_st=\"failed\"; fi;");
+                }
+
+                if (failOnStderr) {
+                    parts.push("  if [ -s \"$md_se\" ]; then md_ok=false; md_st=\"failed\"; fi;");
+                }
+
+                parts.push(
+                    "  md_lt=$( { cat \"$md_so\" 2>/dev/null; if [ -s \"$md_se\" ]; then printf '\\n[STDERR] '; cat \"$md_se\" 2>/dev/null; fi; } | tail -c 1500 | awk 'BEGIN{ORS=\"\"} {gsub(/\\\\/,\"\\\\\\\\\"); gsub(/\"/,\"\\\\\\\"\"); gsub(/\\t/,\"\\\\t\"); gsub(/\\r/,\"\"); if(NR>1) printf \"\\\\n\"; printf \"%s\", $0}' );",
+                    "  rm -f \"$md_so\" \"$md_se\";",
+                    "  printf '\\nRESULT_JSON:{\"status\":\"%s\",\"installed\":%s,\"exit_code\":%d,\"app_name\":null,\"app_version\":null,\"file_verified\":%s,\"log_tail\":\"%s\"}\\n' \"$md_st\" \"$md_ok\" \"$md_ec\" \"$md_fv\" \"$md_lt\";",
+                    "fi"
+                );
+
+                return parts.join(' ');
+            },
+
             parseWrapperResultJson: function (stdout) {
                 var lines = String(stdout || '').split(/\r?\n/);
                 for (var i = lines.length - 1; i >= 0; i--) {
@@ -2928,15 +3118,37 @@ module.exports = function (parent) {
                 var token = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (x) { return x.toString(16).padStart(2, '0'); }).join('');
                 var command;
 
+                var isScriptMode = (job.mode === 'script');
+                var runAsUser = job.runAsUser ? 1 : 0;
+                var wrapperTimeoutMs = isScriptMode ? Math.max(600000, ((job.scriptTimeout || 120) + 30) * 1000) : 600000;
+
                 if (target.isWindows) {
-                    var script = self.buildWindowsInstallWrapperScript({
+                    var script = isScriptMode
+                        ? self.buildWindowsScriptWrapperScript({
+                            fullPath: target.fullPath,
+                            runArgs: installArgs,
+                            expectedOutput: job.expectedOutput || '',
+                            expectedFile: job.expectedFile || '',
+                            failOnStderr: !!job.failOnStderr,
+                            scriptTimeout: job.scriptTimeout || 120
+                        })
+                        : self.buildWindowsInstallWrapperScript({
+                            fullPath: target.fullPath,
+                            runArgs: installArgs,
+                            expectedName: job.expectedName || '',
+                            expectedVersion: job.expectedVersion || '',
+                            expectedFile: job.expectedFile || ''
+                        });
+                    command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + self.encodePowerShellUtf16LE(script);
+                } else if (isScriptMode) {
+                    command = self.buildLinuxScriptWrapperCommand({
                         fullPath: target.fullPath,
                         runArgs: installArgs,
-                        expectedName: job.expectedName || '',
-                        expectedVersion: job.expectedVersion || '',
-                        expectedFile: job.expectedFile || ''
+                        expectedOutput: job.expectedOutput || '',
+                        expectedFile: job.expectedFile || '',
+                        failOnStderr: !!job.failOnStderr,
+                        scriptTimeout: job.scriptTimeout || 120
                     });
-                    command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + self.encodePowerShellUtf16LE(script);
                 } else {
                     var quotedPath = "'" + target.fullPath.replace(/'/g, "'\\''") + "'";
                     command = 'chmod +x ' + quotedPath + ' && ' + quotedPath + (installArgs ? ' ' + installArgs : '') + '; md_exit=$?; st="failed"; inst=false; if [ "$md_exit" -eq 0 ]; then st="installed"; inst=true; fi; printf "\\nRESULT_JSON:{\\"status\\":\\"%s\\",\\"installed\\":%s,\\"exit_code\\":%d,\\"app_name\\":null,\\"app_version\\":null,\\"file_verified\\":false,\\"log_tail\\":null}\\n" "$st" "$inst" "$md_exit"';
@@ -2996,11 +3208,11 @@ module.exports = function (parent) {
                             app_name: null,
                             app_version: null,
                             file_verified: false,
-                            log_tail: 'Таймаут ожидания завершения установщика (10 минут)'
+                            log_tail: isScriptMode ? 'Таймаут ожидания завершения скрипта' : 'Таймаут ожидания завершения установщика (10 минут)'
                         });
-                    }, 600000);
+                    }, wrapperTimeoutMs);
                     try {
-                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, reply: true, responseid: responseId });
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: runAsUser, cmds: command, reply: true, responseid: responseId });
                     } catch (e) {
                         finish(new Error('Не удалось отправить команду: ' + e.message));
                     }
@@ -3012,8 +3224,11 @@ module.exports = function (parent) {
                 return wrapperResult.exit_code === 0 || wrapperResult.exit_code === 3010 || wrapperResult.exit_code === 1641;
             },
 
-            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature, upgradeMode, exitCode) {
+            getNextAlternativeSilentArgs: function (fileName, currentArgs, attempt, verdict, triedArgs, detectedSignature, upgradeMode, exitCode, mode) {
                 var lower = (fileName || '').toLowerCase();
+                if (mode === 'script' || lower.endsWith('.ps1') || lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.sh')) {
+                    return null;
+                }
                 var tried = Array.isArray(triedArgs) ? triedArgs : [currentArgs];
                 if (verdict && verdict.decision === 'stop_fail' && !(upgradeMode && (exitCode === 1638 || verdict.root_cause === 'already_installed'))) return null;
                 if (verdict && verdict.decision === 'retry_same_args') return currentArgs;
@@ -3040,7 +3255,8 @@ module.exports = function (parent) {
 
             verifyAiInstallResult: function (job, node, wrapperResult, currentArgs) {
                 var self = this;
-                var shouldWebSearch = (wrapperResult.status === 'failed' && !job.webSearchResults);
+                var isScriptMode = (job && job.mode === 'script');
+                var shouldWebSearch = (!isScriptMode && wrapperResult.status === 'failed' && !job.webSearchResults);
                 var webPromise = shouldWebSearch
                     ? self.sendServerAction('webSearchSilentArgs', { query: job.fileName }).then(function (wr) {
                         if (wr && wr.ok && Array.isArray(wr.results)) job.webSearchResults = wr.results;
@@ -3049,6 +3265,12 @@ module.exports = function (parent) {
                     : Promise.resolve(job.webSearchResults || []);
 
                 function fallbackSummary() {
+                    if (isScriptMode) {
+                        if (wrapperResult.status === 'installed') {
+                            return { summary: 'Скрипт выполнен (код ' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-140)) : ''), root_cause: null, decision: null, alternative_args: null, remediation_action: null, recommendation: null };
+                        }
+                        return { summary: 'Ошибка выполнения скрипта (exit_code=' + wrapperResult.exit_code + ')' + (wrapperResult.log_tail ? (': ' + wrapperResult.log_tail.slice(-180)) : ''), root_cause: 'script_error', decision: 'stop_fail', alternative_args: null, remediation_action: null, recommendation: 'Проверьте текст скрипта, переданные аргументы и вывод stderr в логе узла.' };
+                    }
                     if (wrapperResult.status === 'installed') {
                         return { summary: 'Установлено: ' + (wrapperResult.app_name || job.fileName) + (wrapperResult.app_version ? (' v' + wrapperResult.app_version) : '') + ' (код ' + wrapperResult.exit_code + ')', root_cause: null, decision: null, alternative_args: null, remediation_action: null, recommendation: null };
                     }
@@ -3062,26 +3284,34 @@ module.exports = function (parent) {
                 }
 
                 return webPromise.then(function (webResults) {
+                    var systemPrompt = isScriptMode
+                        ? [
+                            'Ты — опытный системный инженер MeshCentral. На удалённом ПК выполнялся административный скрипт (.ps1/.bat/.cmd/.sh) в режиме "Выполнение скрипта".',
+                            'Проанализируй exit_code и вывод stdout/stderr (log_tail) и объясни причину сбоя на русском языке.',
+                            'ВАЖНО: НЕ предлагай тихие ключи установки (/S, /VERYSILENT, /qn) и НЕ используй retry_new_args. По умолчанию выбирай decision: "stop_fail" (либо "retry_same_args" с remediation_action, только если мешает заблокированный процесс/служба).',
+                            'Отвечай строго в JSON без markdown: {"summary": "диагноз ошибки скрипта на русском", "root_cause": "script_error|permissions|locked_file|timeout|unknown", "decision": "stop_fail|retry_same_args", "alternative_args": null, "remediation_action": null, "recommendation": "конкретный совет администратору"}'
+                        ].join(' ')
+                        : [
+                            'Ты — опытный системный инженер и автономный ИИ-агент развёртывания MeshCentral (для 1С, MSI, EXE, служебных утилит и любого ПО на Windows).',
+                            'Правила статусов:',
+                            '1) status == "installed": установка выполнена и подтверждена враппером.',
+                            '2) status == "installed_reboot_required" (коды 3010, 1641): установка успешна, НЕ перезапускать, требуется перезагрузка.',
+                            '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами.',
+                            '4) status == "failed": враппер не нашёл новой записи в Uninstall/Services (например, утилита не пишет в Uninstall или это обновление поверх старой версии с той же DisplayVersion), либо произошла реальная ошибка. У тебя ПОЛНАЯ СВОБОДА технического анализа!',
+                            'Проанализируй exit_code, имя файла, currentArgs, triedArgs, attemptHistory, upgradeMode, detectedSignature, webSearchResults, log_tail.',
+                            'Выбери одно из четырёх решений в поле "decision":',
+                            '- "confirm_installed": ТОЛЬКО если exit_code == 0 (или 3010/1641) И в log_tail есть явное прямое подтверждение от самой программы, что установка/обновление/интеграция успешно выполнена (и нет ошибок, exception, Invalid target name, failed). Используй это для утилит без записи в Uninstall или обновлений поверх старой версии!',
+                            '- "retry_new_args": если причина именно в неверных тихих ключах (wrong_args), укажи лучшие альтернативные ключи в "alternative_args" (НИКОГДА не повторяй ключи из triedArgs).',
+                            '- "retry_same_args": если ключи правильные, но мешает локальное состояние на ПК (например, запущена 1С 1cv8.exe / ragent, занят файл, висит прошлый установщик, не хватает места в Temp, нужно остановить службу) — задай структурированное безопасное действие в "remediation_action": {"type": "kill_processes|stop_service|msi_uninstall_guid|clean_temp", "targets": [...]} и повтори с теми же ключами.',
+                            '- Если upgradeMode == true и установщик остановился из-за уже установленной старой версии (код 1638, "already installed", "уже установлена"), НЕ останавливайся! Либо выбери "retry_new_args" с параметрами переустановки (для .msi: "/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart"), либо выбери "retry_same_args" и в "remediation_action" укажи {"type": "msi_uninstall_guid", "targets": ["{GUID}"]}.',
+                            '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо уже установлена при upgradeMode == false).',
+                            'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "confirm_installed|retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_action": {"type": "kill_processes|stop_service|msi_uninstall_guid|clean_temp", "targets": ["..."]} или null, "recommendation": "конкретный совет администратору"}'
+                        ].join(' ');
                     var payload = {
                         messages: [
                             {
                                 role: 'system',
-                                content: [
-                                    'Ты — опытный системный инженер и автономный ИИ-агент развёртывания MeshCentral (для 1С, MSI, EXE, служебных утилит и любого ПО на Windows).',
-                                    'Правила статусов:',
-                                    '1) status == "installed": установка выполнена и подтверждена враппером.',
-                                    '2) status == "installed_reboot_required" (коды 3010, 1641): установка успешна, НЕ перезапускать, требуется перезагрузка.',
-                                    '3) status == "retry_busy" (коды 1618, 32): ожидание 45-60 сек и повтор с теми же параметрами.',
-                                    '4) status == "failed": враппер не нашёл новой записи в Uninstall/Services (например, утилита не пишет в Uninstall или это обновление поверх старой версии с той же DisplayVersion), либо произошла реальная ошибка. У тебя ПОЛНАЯ СВОБОДА технического анализа!',
-                                    'Проанализируй exit_code, имя файла, currentArgs, triedArgs, attemptHistory, upgradeMode, detectedSignature, webSearchResults, log_tail.',
-                                    'Выбери одно из четырёх решений в поле "decision":',
-                                    '- "confirm_installed": ТОЛЬКО если exit_code == 0 (или 3010/1641) И в log_tail есть явное прямое подтверждение от самой программы, что установка/обновление/интеграция успешно выполнена (и нет ошибок, exception, Invalid target name, failed). Используй это для утилит без записи в Uninstall или обновлений поверх старой версии!',
-                                    '- "retry_new_args": если причина именно в неверных тихих ключах (wrong_args), укажи лучшие альтернативные ключи в "alternative_args" (НИКОГДА не повторяй ключи из triedArgs).',
-                                    '- "retry_same_args": если ключи правильные, но мешает локальное состояние на ПК (например, запущена 1С 1cv8.exe / ragent, занят файл, висит прошлый установщик, не хватает места в Temp, нужно остановить службу) — задай структурированное безопасное действие в "remediation_action": {"type": "kill_processes|stop_service|msi_uninstall_guid|clean_temp", "targets": [...]} и повтори с теми же ключами.',
-                                    '- Если upgradeMode == true и установщик остановился из-за уже установленной старой версии (код 1638, "already installed", "уже установлена"), НЕ останавливайся! Либо выбери "retry_new_args" с параметрами переустановки (для .msi: "/qn REINSTALL=ALL REINSTALLMODE=vomus /norestart"), либо выбери "retry_same_args" и в "remediation_action" укажи {"type": "msi_uninstall_guid", "targets": ["{GUID}"]}.',
-                                    '- "stop_fail": если проблема внешняя и повторный запуск на этом ПК бесполезен (например: нет доступа к внешнему устройству/сети/паролю, несовместимая ОС, нехватка прав, битый дистрибутив, либо уже установлена при upgradeMode == false).',
-                                    'Отвечай строго в JSON без markdown: {"summary": "развёрнутый технический диагноз причины на русском", "root_cause": "wrong_args|locked_file|permissions|prerequisite|antivirus|already_installed|corrupted|timeout|unknown", "decision": "confirm_installed|retry_new_args|retry_same_args|stop_fail", "alternative_args": "альтернативные ключи или null", "remediation_action": {"type": "kill_processes|stop_service|msi_uninstall_guid|clean_temp", "targets": ["..."]} или null, "recommendation": "конкретный совет администратору"}'
-                                ].join(' ')
+                                content: systemPrompt
                             },
                             {
                                 role: 'user',
@@ -3489,6 +3719,66 @@ module.exports = function (parent) {
                 var downloadName = 'multideploy_' + safeBase + '_' + suffix + '_' + stamp + '.log';
 
                 var blob = new Blob(['\uFEFF' + content], { type: 'text/plain;charset=utf-8' });
+                var url = URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = downloadName;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(function () {
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                }, 100);
+            },
+
+            escapeCsvField: function (val) {
+                var s = String(val === undefined || val === null ? '' : val);
+                if (s.indexOf(';') !== -1 || s.indexOf('"') !== -1 || s.indexOf('\n') !== -1 || s.indexOf('\r') !== -1) {
+                    return '"' + s.replace(/"/g, '""') + '"';
+                }
+                return s;
+            },
+
+            buildExportCsvText: function (job) {
+                var self = this;
+                var lines = ['Компьютер;IP;Статус;Код выхода;Вывод скрипта;Тег;Попыток'];
+                if (job && job.nodes) {
+                    for (var nid in job.nodes) {
+                        var n = job.nodes[nid];
+                        var output = (n.scriptOutput !== undefined && n.scriptOutput !== null && n.scriptOutput !== '')
+                            ? n.scriptOutput
+                            : ((n.wrapperResult && n.wrapperResult.log_tail) ? n.wrapperResult.log_tail : (n.error || (n.aiVerdict && n.aiVerdict.summary) || ''));
+                        var exitCode = (n.exitCode !== undefined && n.exitCode !== null)
+                            ? n.exitCode
+                            : ((n.wrapperResult && n.wrapperResult.exit_code !== undefined && n.wrapperResult.exit_code !== null) ? n.wrapperResult.exit_code : '');
+                        var tagVal = (n.tagAdded && job.tag) ? job.tag : '';
+                        var row = [
+                            self.escapeCsvField(n.name || nid),
+                            self.escapeCsvField(n.ip || ''),
+                            self.escapeCsvField(n.status || ''),
+                            self.escapeCsvField(exitCode),
+                            self.escapeCsvField(output),
+                            self.escapeCsvField(tagVal),
+                            self.escapeCsvField(n.attempts || 1)
+                        ];
+                        lines.push(row.join(';'));
+                    }
+                }
+                return '\uFEFF' + lines.join('\r\n');
+            },
+
+            exportMonitorCsv: function () {
+                var job = this.lastMonitorJob || this.nativeJob;
+                if (!job || !job.nodes) {
+                    alert('Нет данных о задаче для выгрузки.');
+                    return;
+                }
+                var csvContent = this.buildExportCsvText(job);
+                var safeBase = String(job.fileName || 'deploy').replace(/[^a-zA-Z0-9._-]+/g, '_');
+                var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+                var downloadName = 'multideploy_' + safeBase + '_' + stamp + '.csv';
+
+                var blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
                 var url = URL.createObjectURL(blob);
                 var a = document.createElement('a');
                 a.href = url;
@@ -4221,11 +4511,22 @@ module.exports = function (parent) {
                 var target = this.getNativeTarget(job, job.nodes[nodeId]);
                 var token = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (x) { return x.toString(16).padStart(2, '0'); }).join('');
                 var marker = 'MULTIDEPLOY_RESULT_' + token + '_';
+                var runAsUser = job.runAsUser ? 1 : 0;
                 var command;
                 if (target.isWindows) {
-                    var script = "try { $p = Start-Process -FilePath '" + target.fullPath.replace(/'/g, "''") + "'";
-                    if (job.runArgs) script += " -ArgumentList '" + job.runArgs.replace(/'/g, "''") + "'";
-                    script += " -Wait -PassThru -ErrorAction Stop; Write-Output ('" + marker + "' + $p.ExitCode) } catch { Write-Output '" + marker + "ERROR' }";
+                    var lowerPath = target.fullPath.toLowerCase();
+                    var safePath = target.fullPath.replace(/'/g, "''");
+                    var safeArgs = (job.runArgs || '').replace(/'/g, "''");
+                    var script;
+                    if (lowerPath.endsWith('.ps1')) {
+                        script = "try { $f='" + safePath + "'; $a='" + safeArgs + "'; $al = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $f + '\"' + $(if($a){' '+$a}else{''}); $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $al -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; Write-Output ('" + marker + "' + $p.ExitCode) } catch { Write-Output '" + marker + "ERROR' }";
+                    } else if (lowerPath.endsWith('.bat') || lowerPath.endsWith('.cmd')) {
+                        script = "try { $f='" + safePath + "'; $a='" + safeArgs + "'; $al = '/d /s /c \"\"' + $f + '\"' + $(if($a){' '+$a}else{''}) + '\"'; $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $al -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; Write-Output ('" + marker + "' + $p.ExitCode) } catch { Write-Output '" + marker + "ERROR' }";
+                    } else {
+                        script = "try { $p = Start-Process -FilePath '" + safePath + "'";
+                        if (job.runArgs) script += " -ArgumentList '" + safeArgs + "'";
+                        script += " -Wait -PassThru -ErrorAction Stop; Write-Output ('" + marker + "' + $p.ExitCode) } catch { Write-Output '" + marker + "ERROR' }";
+                    }
                     var bytes = '';
                     for (var i = 0; i < script.length; i++) {
                         var code = script.charCodeAt(i);
@@ -4267,7 +4568,7 @@ module.exports = function (parent) {
                     socket.addEventListener('message', onMessage);
                     timer = setTimeout(function () { finish(new Error('\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u043d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043d: \u0430\u0433\u0435\u043d\u0442 \u043d\u0435 \u043e\u0442\u0432\u0435\u0442\u0438\u043b \u0437\u0430 10 \u043c\u0438\u043d\u0443\u0442')); }, 600000);
                     try {
-                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: 0, cmds: command, reply: true, responseid: responseId });
+                        meshserver.send({ action: 'runcommands', nodeids: [nodeId], type: target.isWindows ? 1 : 3, runAsUser: runAsUser, cmds: command, reply: true, responseid: responseId });
                     } catch (e) { finish(new Error('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u043a\u043e\u043c\u0430\u043d\u0434\u0443: ' + e.message)); }
                 });
             },
@@ -4332,6 +4633,9 @@ module.exports = function (parent) {
                                 <span id="md-monitor-filter-info" style="font-size: 12px; color: #38bdf8;"></span>
                             </div>
                             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.exportMonitorCsv()" title="Выгрузить таблицу результатов в CSV (Excel)">
+                                    📊 Выгрузить результаты в CSV (Excel)
+                                </button>
                                 <button class="md-btn md-btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="window.MultiDeployPlugin.exportMonitorLogs('completed')" title="Скачать лог всех успешно завершившихся компьютеров">
                                     📥 Лог успешных
                                 </button>
@@ -4487,10 +4791,12 @@ module.exports = function (parent) {
 
                         if (!self.matchesMonitorFilter(n)) continue;
 
-                        var rawSummary = (n.aiVerdict && n.aiVerdict.summary)
-                            ? String(n.aiVerdict.summary)
-                            : (n.error ? String(n.error) : String(n.stageText || n.status || ''));
-                        var isErrSummary = !(n.aiVerdict && n.aiVerdict.summary) && !!n.error;
+                        var rawSummary = (job.mode === 'script' && n.scriptOutput)
+                            ? String(n.scriptOutput)
+                            : ((n.aiVerdict && n.aiVerdict.summary)
+                                ? String(n.aiVerdict.summary)
+                                : (n.error ? String(n.error) : String(n.stageText || n.status || '')));
+                        var isErrSummary = (n.status === 'failed') || (!(n.aiVerdict && n.aiVerdict.summary) && !!n.error);
                         var isVerdictExpanded = !!self.expandedVerdicts[nodeId];
                         var shortLimit = 95;
                         var encodedNid = encodeURIComponent(nodeId);

@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.7.0] - 2026-12-28
+### Added
+- **Режим «📜 Выполнение скрипта» (`job.mode = 'script'`):**
+  - Добавлен переключатель режима в мастере развёртывания (**«📦 Установка ПО»** / **«📜 Выполнение скрипта»**) с автоматическим включением при выборе `.ps1`, `.bat`, `.cmd`, `.sh`.
+  - Добавлены настройки выполнения скриптов: выбор контекста **`SYSTEM` (`runAsUser: 0`)** или **Активный пользователь (`runAsUser: 1`)**, таймаут скрипта (`scriptTimeout`, по умолчанию `120` сек), «Ожидаемый текст в выводе» (`expectedOutput`, строка или `/regex/`) и опция «Считать ошибкой непустой `stderr`» (`failOnStderr`).
+  - Реализован специализированный раннер `buildWindowsScriptWrapperScript` (раздельный захват `stdout`/`stderr` в UTF-8, `$ErrorActionPreference='Stop'`, проверка `$LASTEXITCODE`, таймаут, приоритет кастомного `RESULT_JSON`, длина команды `< 6000` символов) и Linux `.sh`-раннер `buildLinuxScriptWrapperCommand`.
+  - Вывод скрипта (`stdout`/`stderr`, до `1500` символов) всегда сохраняется в `RESULT_JSON.log_tail` и отображается в таблице мониторинга.
+  - Добавлена кнопка **«📊 Выгрузить результаты в CSV (Excel)»** (UTF-8 с BOM `\uFEFF`, разделитель `;`, экранирование `;`, `"` и многострочных значений).
+
+### Fixed
+- **Запуск `.ps1` и `.bat`/`.cmd` во всех путях:** `buildWindowsScriptWrapperScript`, `runNativeFile` и `dispatchNodeDeploy` теперь вызывают `.ps1` через `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass` и `.bat`/`.cmd` через `cmd.exe /d /s /c` вместо прямого `Start-Process` на файл скрипта, с корректной передачей `runAsUser`.
+- **Очистка системных флагов из поля аргументов:** `onAiPresetChange('ps1'|'cmd')` и `inspectLocalInstallerSignature` больше не подставляют `-ExecutionPolicy Bypass` или `/C` в поле пользовательских аргументов.
+- **Отключение лишнего поиска и перебора ключей для скриптов:** в режиме `script` отключён 45-секундный опрос `Uninstall`/`Services`, `webSearchSilentArgs` не вызывается (`0` запросов), а альтернативные ключи установки (`/S`, `/VERYSILENT`) не предлагаются.
+
 ## [2.6.0] - 2026-12-28
 ### Added
 - **Автономный кроссплатформенный тест-стенд (`npm test`):**

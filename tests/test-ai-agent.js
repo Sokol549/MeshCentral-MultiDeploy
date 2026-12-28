@@ -1005,7 +1005,286 @@ async function runTests() {
         assert.strictEqual(validatePowerShellScript('Write-Output "no marker"').valid, false, 'Must catch missing RESULT_JSON:');
         console.log('✅ validatePowerShellScript catches invalid scripts cleanly');
 
-        console.log('\n🎉 ALL 19 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // =========================================================================
+        // STAGE 2 (v2.7.0) TESTS (Gate 2)
+        // =========================================================================
+
+        // 20. Preset & signature cleanup for scripts + buildWindowsScriptWrapperScript validation (< 6000 chars)
+        console.log('\n[Test 20] Testing script presets, signatures & buildWindowsScriptWrapperScript...');
+        assert.strictEqual(typeof ui.buildWindowsScriptWrapperScript, 'function');
+        const sigPs1 = await ui.inspectLocalInstallerSignature({ name: 'check_disk.ps1', size: 120 });
+        assert.strictEqual(sigPs1.preset, 'ps1');
+        assert.strictEqual(sigPs1.args, '', 'ps1 signature args must be empty (runner supplies -ExecutionPolicy Bypass)');
+        assert.strictEqual(sigPs1.mode, 'script');
+
+        const sigBat = await ui.inspectLocalInstallerSignature({ name: 'cleanup.cmd', size: 80 });
+        assert.strictEqual(sigBat.preset, 'cmd');
+        assert.strictEqual(sigBat.args, '', 'cmd signature args must be empty (runner supplies /d /s /c)');
+        assert.strictEqual(sigBat.mode, 'script');
+
+        const sigSh = await ui.inspectLocalInstallerSignature({ name: 'audit.sh', size: 60 });
+        assert.strictEqual(sigSh.mode, 'script');
+        assert.strictEqual(sigSh.args, '');
+
+        const ps1Wrapper = ui.buildWindowsScriptWrapperScript({
+            fullPath: 'C:\\Temp\\audit script.ps1',
+            runArgs: '-Target "C:\\1C" -Verbose',
+            expectedOutput: 'OK_DONE',
+            expectedFile: 'C:\\Temp\\done.flag',
+            failOnStderr: true,
+            scriptTimeout: 90
+        });
+        const ps1Val = validatePowerShellScript(ps1Wrapper, { maxCmdLen: 6000 });
+        assert.strictEqual(ps1Val.valid, true, 'Script wrapper validation failed: ' + ps1Val.errors.join('; '));
+        assert(ps1Val.cmdLength < 6000, 'Script wrapper command length must be < 6000, got ' + ps1Val.cmdLength);
+        assert(ps1Wrapper.includes('powershell.exe'), 'ps1 wrapper must invoke powershell.exe');
+        assert(ps1Wrapper.includes('-ExecutionPolicy Bypass'), 'ps1 wrapper must use -ExecutionPolicy Bypass');
+        assert(ps1Wrapper.includes('cmd.exe'), 'wrapper must support cmd.exe for .bat/.cmd');
+        assert(!ps1Wrapper.includes('saps $f -ArgumentList $a'), 'ps1/cmd must not fall through to generic Start-Process');
+
+        const batWrapper = ui.buildWindowsScriptWrapperScript({
+            fullPath: 'C:\\Temp\\fix.bat',
+            runArgs: '/arg1',
+            scriptTimeout: 60
+        });
+        const batVal = validatePowerShellScript(batWrapper, { maxCmdLen: 6000 });
+        assert.strictEqual(batVal.valid, true, 'Batch wrapper validation failed: ' + batVal.errors.join('; '));
+        console.log(`✅ Script presets & buildWindowsScriptWrapperScript verified (cmdLength=${ps1Val.cmdLength} < 6000)`);
+
+        // 21. All 3 Windows execution paths (.ps1 & .bat/.cmd) + runAsUser (0/1)
+        console.log('\n[Test 21] Testing .ps1/.bat/.cmd across runAiInstallWrapper, runNativeFile, dispatchNodeDeploy + runAsUser...');
+        const listeners21 = [];
+        const sent21 = [];
+        const origMs21 = global.meshserver;
+        global.meshserver = {
+            socket: {
+                addEventListener: function (ev, fn) { if (ev === 'message') listeners21.push(fn); },
+                removeEventListener: function (ev, fn) {
+                    const idx = listeners21.indexOf(fn);
+                    if (idx !== -1) listeners21.splice(idx, 1);
+                }
+            },
+            send: function (msg) {
+                sent21.push(msg);
+                if (msg.reply && msg.responseid) {
+                    setImmediate(() => {
+                        listeners21.slice().forEach(fn => fn({
+                            data: JSON.stringify({ action: 'runcommands', responseid: msg.responseid, result: 'OK' })
+                        }));
+                        let decodedCmdText = msg.cmds || '';
+                        if (decodedCmdText.includes('-EncodedCommand ')) {
+                            decodedCmdText = Buffer.from(decodedCmdText.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+                        }
+                        const m = decodedCmdText.match(/MULTIDEPLOY_RESULT_[a-f0-9]+_/);
+                        const out = m
+                            ? (m[0] + '0')
+                            : 'RESULT_JSON:{"status":"installed","installed":true,"exit_code":0,"app_name":null,"app_version":null,"file_verified":false,"log_tail":"ok"}';
+                        listeners21.slice().forEach(fn => fn({
+                            data: JSON.stringify({ action: 'msg', type: 'runcommands', responseid: msg.responseid, result: out })
+                        }));
+                    });
+                }
+            }
+        };
+
+        // 21a: runAiInstallWrapper in script mode with runAsUser=1
+        const scriptJob21 = {
+            mode: 'script',
+            fileName: 'task.ps1',
+            destPath: 'C:\\Temp',
+            runArgs: '-Param1 val1',
+            runAsUser: 1,
+            scriptTimeout: 45,
+            nodes: { 'n_win': { name: 'WinNode', os: 'Windows 10' } }
+        };
+        await ui.runAiInstallWrapper(scriptJob21, 'n_win', '-Param1 val1');
+        assert.strictEqual(sent21.length, 1);
+        assert.strictEqual(sent21[0].runAsUser, 1, 'runAiInstallWrapper must pass runAsUser=1');
+        const decodedWrapper21 = Buffer.from(sent21[0].cmds.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+        assert(decodedWrapper21.includes('powershell.exe') && decodedWrapper21.includes('-Param1 val1'));
+
+        // 21b: runNativeFile for .ps1 and .bat with runAsUser=1 and runAsUser=0
+        await ui.runNativeFile({ fileName: 'hello.ps1', destPath: 'C:\\Temp', runArgs: '-Flag 1', runAsUser: 1, nodes: { 'n_win': { os: 'Windows 10' } } }, 'n_win');
+        assert.strictEqual(sent21[1].runAsUser, 1);
+        const decodedNativePs1 = Buffer.from(sent21[1].cmds.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+        assert(decodedNativePs1.includes("Start-Process -FilePath 'powershell.exe'"), 'runNativeFile must invoke powershell.exe for .ps1');
+        assert(decodedNativePs1.includes('-Flag 1'));
+
+        await ui.runNativeFile({ fileName: 'hello.bat', destPath: 'C:\\Temp', runArgs: '/y', runAsUser: 0, nodes: { 'n_win': { os: 'Windows 10' } } }, 'n_win');
+        assert.strictEqual(sent21[2].runAsUser, 0);
+        const decodedNativeBat = Buffer.from(sent21[2].cmds.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+        assert(decodedNativeBat.includes("Start-Process -FilePath 'cmd.exe'") && decodedNativeBat.includes('/d /s /c'), 'runNativeFile must invoke cmd.exe /d /s /c for .bat');
+
+        global.meshserver = origMs21;
+
+        // 21c: dispatchNodeDeploy via /plugin/multideploy/api/deploy
+        const deployFilePath = path.join(testDataDir, 'multideploy', 'files', 'test_dispatch_script.ps1');
+        fs.mkdirSync(path.dirname(deployFilePath), { recursive: true });
+        fs.writeFileSync(deployFilePath, 'Write-Output "hi"');
+        const wsSent21 = [];
+        mockMeshServer.webserver.wsagents['node//pharmacy_01'] = {
+            send: function (raw) { wsSent21.push(JSON.parse(raw)); }
+        };
+        const deployRes21 = await simulateRequest('POST', '/plugin/multideploy/api/deploy', {
+            fileId: 'test_dispatch_script.ps1',
+            fileName: 'test_dispatch_script.ps1',
+            targets: ['node//pharmacy_01'],
+            nodeOS: { 'node//pharmacy_01': 'Windows 10 Pro' },
+            runAfter: true,
+            runArgs: '-CheckOnly',
+            runAsUser: 1
+        });
+        assert.strictEqual(deployRes21.statusCode, 200);
+        assert.strictEqual(wsSent21.length, 1);
+        assert.strictEqual(wsSent21[0].runAsUser, 1, 'dispatchNodeDeploy must pass runAsUser=1');
+        assert(wsSent21[0].cmds.includes('powershell.exe') && wsSent21[0].cmds.includes('/d /s /c'), 'dispatchNodeDeploy must handle .ps1 and .bat/.cmd via powershell.exe / cmd.exe');
+        delete mockMeshServer.webserver.wsagents['node//pharmacy_01'];
+        console.log('✅ All 3 script execution paths & runAsUser verified');
+
+        // 22. Script output preservation, expectedOutput failure on exit_code=0, custom RESULT_JSON priority, and 0 webSearch calls on script failure
+        console.log('\n[Test 22] Testing script status logic, stdout preservation & 0 webSearch/silent-args on failure...');
+        const origSendFile22 = ui.sendNativeFile;
+        const origRunWrap22 = ui.runAiInstallWrapper;
+        const origOnSuccess22 = ui.onAiNodeSuccess;
+        const origUpdateUI22 = ui.updateMonitorUI;
+        const origSendAction22 = ui.sendServerAction;
+
+        let webSearchCalls22 = 0;
+        let aiVerifyCalls22 = 0;
+        ui.sendNativeFile = function () { return Promise.resolve(); };
+        ui.onAiNodeSuccess = function (job, nodeId) { job.nodes[nodeId].status = 'completed'; return Promise.resolve(); };
+        ui.updateMonitorUI = function () {};
+        ui.sendServerAction = function (action, payload) {
+            if (action === 'webSearchSilentArgs') {
+                webSearchCalls22++;
+                return Promise.resolve({ ok: true, results: [] });
+            }
+            if (action === 'aiChat') {
+                aiVerifyCalls22++;
+                return Promise.resolve({
+                    ok: true,
+                    data: { choices: [{ message: { content: JSON.stringify({ summary: 'Ошибка в скрипте', root_cause: 'script_error', decision: 'stop_fail', alternative_args: null, remediation_action: null, recommendation: 'Проверьте логи' }) } }] }
+                });
+            }
+            return origSendAction22.call(ui, action, payload);
+        };
+
+        // 22a: Successful script saves stdout in node.scriptOutput with 0 AI calls
+        ui.runAiInstallWrapper = function () {
+            return Promise.resolve({ status: 'installed', installed: true, exit_code: 0, app_name: null, app_version: null, file_verified: false, log_tail: 'Свободно на диске C: 42 ГБ' });
+        };
+        const scriptOkJob = {
+            jobId: 'scr_ok_22', mode: 'script', fileName: 'disk.ps1', fileSize: 50, runArgs: '', maxRetries: 2, selfHeal: true,
+            nodes: { 'n1': { name: 'PC1', status: 'queued', attempts: 1, fileDelivered: true, log: [] } }
+        };
+        await ui.processAiNode(scriptOkJob, 'n1');
+        assert.strictEqual(scriptOkJob.nodes['n1'].status, 'completed');
+        assert.strictEqual(scriptOkJob.nodes['n1'].scriptOutput, 'Свободно на диске C: 42 ГБ');
+        assert.strictEqual(aiVerifyCalls22, 0, 'Successful script must NOT call LLM');
+
+        // 22b: Failed script (e.g. exit_code=0 but expectedOutput mismatch or exit_code=1) must NOT call webSearchSilentArgs and must NOT retry with /S
+        let runWrapperCount22 = 0;
+        ui.runAiInstallWrapper = function () {
+            runWrapperCount22++;
+            return Promise.resolve({ status: 'failed', installed: false, exit_code: 0, app_name: null, app_version: null, file_verified: false, log_tail: 'Unexpected output' });
+        };
+        const scriptFailJob = {
+            jobId: 'scr_fail_22', mode: 'script', fileName: 'check.ps1', fileSize: 50, runArgs: '', expectedOutput: 'ALL_OK', maxRetries: 2, selfHeal: true,
+            nodes: { 'n1': { name: 'PC1', status: 'queued', attempts: 1, fileDelivered: true, log: [] } }
+        };
+        await ui.processAiNode(scriptFailJob, 'n1');
+        assert.strictEqual(scriptFailJob.nodes['n1'].status, 'failed');
+        assert.strictEqual(webSearchCalls22, 0, 'webSearchSilentArgs must NOT be called in script mode');
+        assert.strictEqual(runWrapperCount22, 1, 'Failed script must NOT retry with /S or /VERYSILENT');
+        assert.strictEqual(ui.getNextAlternativeSilentArgs('check.ps1', '', 1, { decision: 'retry_new_args', alternative_args: '/S' }, [], null, false, 1, 'script'), null);
+
+        ui.sendNativeFile = origSendFile22;
+        ui.runAiInstallWrapper = origRunWrap22;
+        ui.onAiNodeSuccess = origOnSuccess22;
+        ui.updateMonitorUI = origUpdateUI22;
+        ui.sendServerAction = origSendAction22;
+        console.log('✅ Script status logic, stdout preservation & 0 webSearch/silent-args verified');
+
+        // 23. Real Linux /bin/sh execution of buildLinuxScriptWrapperCommand
+        console.log('\n[Test 23] Testing real /bin/sh execution of Linux script runner...');
+        const shDir = path.join(testDataDir, 'sh_tests');
+        fs.mkdirSync(shDir, { recursive: true });
+
+        // 23a: Cyrillic stdout + exit_code 0 + expectedOutput match
+        const shOkPath = path.join(shDir, 'ok.sh');
+        fs.writeFileSync(shOkPath, '#!/bin/sh\necho "Аптека №1: диск OK — кириллица"\nexit 0\n');
+        const cmdOk = ui.buildLinuxScriptWrapperCommand({ fullPath: shOkPath, expectedOutput: 'кириллица', scriptTimeout: 10 });
+        const outOk = execFileSync('/bin/sh', ['-c', cmdOk], { encoding: 'utf8' });
+        const resOk = ui.parseWrapperResultJson(outOk);
+        assert.strictEqual(resOk.status, 'installed');
+        assert.strictEqual(resOk.installed, true);
+        assert.strictEqual(resOk.exit_code, 0);
+        assert(resOk.log_tail.includes('Аптека №1: диск OK — кириллица'));
+
+        // 23b: exit_code 0 but expectedOutput mismatch -> failed
+        const cmdMismatch = ui.buildLinuxScriptWrapperCommand({ fullPath: shOkPath, expectedOutput: 'MISSING_TOKEN', scriptTimeout: 10 });
+        const outMismatch = execFileSync('/bin/sh', ['-c', cmdMismatch], { encoding: 'utf8' });
+        const resMismatch = ui.parseWrapperResultJson(outMismatch);
+        assert.strictEqual(resMismatch.status, 'failed');
+        assert.strictEqual(resMismatch.installed, false);
+        assert.strictEqual(resMismatch.exit_code, 0);
+
+        // 23c: Non-zero exit code + stderr -> failed with stderr in log_tail
+        const shFailPath = path.join(shDir, 'fail.sh');
+        fs.writeFileSync(shFailPath, '#!/bin/sh\necho "step 1"\necho "ошибка доступа" >&2\nexit 5\n');
+        const cmdFail = ui.buildLinuxScriptWrapperCommand({ fullPath: shFailPath, scriptTimeout: 10 });
+        const outFail = execFileSync('/bin/sh', ['-c', cmdFail], { encoding: 'utf8' });
+        const resFail = ui.parseWrapperResultJson(outFail);
+        assert.strictEqual(resFail.status, 'failed');
+        assert.strictEqual(resFail.installed, false);
+        assert.strictEqual(resFail.exit_code, 5);
+        assert(resFail.log_tail.includes('[STDERR]') && resFail.log_tail.includes('ошибка доступа'));
+
+        // 23d: Custom RESULT_JSON from script takes priority
+        const shCustomPath = path.join(shDir, 'custom.sh');
+        fs.writeFileSync(shCustomPath, '#!/bin/sh\necho "pre"\necho \'RESULT_JSON:{"status":"installed","installed":true,"exit_code":0,"app_name":"CustomSh","app_version":"1.2","file_verified":true,"log_tail":"custom ok"}\'\nexit 0\n');
+        const cmdCustom = ui.buildLinuxScriptWrapperCommand({ fullPath: shCustomPath, expectedOutput: 'WOULD_FAIL_IF_NOT_CUSTOM', scriptTimeout: 10 });
+        const outCustom = execFileSync('/bin/sh', ['-c', cmdCustom], { encoding: 'utf8' });
+        const resCustom = ui.parseWrapperResultJson(outCustom);
+        assert.strictEqual(resCustom.status, 'installed');
+        assert.strictEqual(resCustom.app_name, 'CustomSh');
+        assert.strictEqual(resCustom.log_tail, 'custom ok');
+        console.log('✅ Real /bin/sh Linux script runner verified (Cyrillic, expectedOutput, exit codes, custom RESULT_JSON)');
+
+        // 24. CSV export with UTF-8 BOM and escaping of ;, ", and multiline output
+        console.log('\n[Test 24] Testing CSV export (UTF-8 BOM, ; delimiter, quoting & multiline)...');
+        const csvJob = {
+            fileName: 'audit.ps1',
+            tag: 'audit_ok',
+            nodes: {
+                'n1': {
+                    name: 'Аптека; "Центр"',
+                    ip: '10.0.0.15',
+                    status: 'completed',
+                    exitCode: 0,
+                    scriptOutput: 'Строка 1; значение "А"\nСтрока 2',
+                    tagAdded: true,
+                    attempts: 1
+                },
+                'n2': {
+                    name: 'Аптека 2',
+                    ip: '10.0.0.16',
+                    status: 'failed',
+                    exitCode: 1,
+                    scriptOutput: 'Простой вывод',
+                    tagAdded: false,
+                    attempts: 2
+                }
+            }
+        };
+        const csvText = ui.buildExportCsvText(csvJob);
+        assert.strictEqual(csvText.charCodeAt(0), 0xFEFF, 'CSV must start with UTF-8 BOM \\uFEFF');
+        assert(csvText.includes('Компьютер;IP;Статус;Код выхода;Вывод скрипта;Тег;Попыток'));
+        assert(csvText.includes('"Аптека; ""Центр""";10.0.0.15;completed;0;"Строка 1; значение ""А""\nСтрока 2";audit_ok;1'));
+        assert(csvText.includes('Аптека 2;10.0.0.16;failed;1;Простой вывод;;2'));
+        console.log('✅ CSV export verified');
+
+        console.log('\n🎉 ALL 24 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {
