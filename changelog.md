@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.2] - 2026-12-28
+### Fixed
+- **Устранён CLIXML-вывод в `stderr` и утечка `/qn /norestart` в режим скриптов:**
+  - При переключении в режим **«📜 Выполнение скрипта»** (`setAiMode('script')`) поле аргументов теперь автоматически очищается от шаблонных ключей установщиков (`/qn /norestart`, `/S`, `/VERYSILENT` и др.), чтобы они не передавались в `.ps1`/`.cmd`/`.sh`.
+  - В `buildWindowsScriptWrapperScript` внутренний запуск `.ps1` переведён на `-OutputFormat Text` и `$ProgressPreference=0` (`SilentlyContinue`): `Write-Host` и прогресс-бары командлетов вроде `Add-MpPreference` больше не сериализуются в `#< CLIXML` в `stderr` и не вызывают ложных сбоев при включённой опции «Считать ошибкой непустой stderr» или поиске `expectedOutput`.
+  - В `runAiInstallWrapper` добавлена очистка CLIXML-тегов также для `parsed.log_tail`.
+
 ## [3.0.1] - 2026-12-28
 ### Fixed
 - **Исправлен критический сбой запуска скриптов в Windows PowerShell 5.1 (`Invoke-History` / `exit_code: -1`):**

@@ -2368,7 +2368,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.1</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.2</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -2852,6 +2852,23 @@ module.exports = function (parent) {
                 if (titleEl) titleEl.innerText = isScript ? '⚙️ 3. ПАРАМЕТРЫ ВЫПОЛНЕНИЯ СКРИПТА' : '⚙️ 3. ПАРАМЕТРЫ ТИХОЙ УСТАНОВКИ';
                 var argsLbl = document.getElementById('md-ai-args-label');
                 if (argsLbl) argsLbl.innerText = isScript ? 'Аргументы скрипта (опционально):' : 'Ключи тихой установки (аргументы):';
+                var argsEl = document.getElementById('md-ai-run-args');
+                if (argsEl) {
+                    var installerDefaults = ['/qn /norestart', '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '/S', '/s /v"/qn"', '/quiet /norestart', '-y'];
+                    if (isScript) {
+                        argsEl.placeholder = 'Например: -Target C:\\App -Force';
+                        if (argsEl.dataset.userEdited !== '1' || installerDefaults.indexOf(argsEl.value.trim()) !== -1) {
+                            argsEl.value = '';
+                            delete argsEl.dataset.userEdited;
+                        }
+                    } else {
+                        argsEl.placeholder = '';
+                        if (argsEl.dataset.userEdited !== '1' && !argsEl.value.trim()) {
+                            var presetEl = document.getElementById('md-ai-preset');
+                            if (presetEl) this.onAiPresetChange(presetEl.value);
+                        }
+                    }
+                }
                 var startBtn = document.getElementById('md-ai-start-btn');
                 if (startBtn) startBtn.innerText = isScript ? '📜 Запустить скрипт на компьютерах' : '🤖 Запустить ИИ-Агента развёртывания';
             },
@@ -4403,12 +4420,12 @@ module.exports = function (parent) {
                 if (nodeIpB64) envSet += "$env:MD_NODE_IP=$u.GetString([Convert]::FromBase64String('" + nodeIpB64 + "'));";
 
                 return [
-                    "[Console]::OutputEncoding=$OutputEncoding=$u=[Text.Encoding]::UTF8;$ErrorActionPreference='Stop';" + envSet,
+                    "[Console]::OutputEncoding=$OutputEncoding=$u=[Text.Encoding]::UTF8;$ErrorActionPreference=1;" + envSet,
                     "$ok=$fv=$false;$ec=0;$lt='';",
                     "try{",
                     "$f='" + fullPath + "';$a='" + runArgs + "';$eo='" + expectedOutput + "';$ef='" + expectedFile + "';$fs='" + failOnStderr + "';$to=" + timeoutSec + ";",
                     "$g=\"$PID$(random)\";$so=\"$env:TEMP\\mdso_$g.log\";$se=\"$env:TEMP\\mdse_$g.log\";$pe=$p=$null;",
-                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$ic='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=''Stop'';try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoP -NonI -ExecutionPolicy Bypass -Enc '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ic))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$ic='$u=[Text.Encoding]::UTF8;[Console]::OutputEncoding=$u;$ErrorActionPreference=1;$ProgressPreference=0;try{& '''+$f.Replace('''','''''')+''' '+$a+';if($LASTEXITCODE){exit $LASTEXITCODE}}catch{[Console]::Error.WriteLine($_);if($LASTEXITCODE){exit $LASTEXITCODE}else{exit 1}}';$ex='powershell.exe';$al='-NoP -NonI -OutputFormat Text -EP Bypass -Enc '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ic))}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
                     "function _mdr($x){try{if(Test-Path $x){[IO.File]::ReadAllText($x,$u).TrimStart([char]0xFEFF)}else{''}}catch{''}};$ot=_mdr $so;$et=_mdr $se;rm $so,$se -Force -EA 0;",
                     "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){'RESULT_JSON:'+$matches[1];exit 0};",
                     "$ok=($ec -eq 0);",
@@ -4417,7 +4434,7 @@ module.exports = function (parent) {
                     "$o=$ot.Trim();$e=$et.Trim();if($fs -eq '1' -and $e){$ok=$false};",
                     "$pt=@();if($o){$pt+=$o};if($e){$pt+=\"[STDERR] $e\"}elseif($pe){$pt+=$pe};$lt=$pt -join \"`n\";if($lt.Length -gt 1500){$lt=$lt.Substring($lt.Length-1500)}",
                     "}catch{$ec=-1;$ok=$false;$lt=$_.Exception.Message};",
-                    "$st=if($ok){'installed'}else{'failed'};'RESULT_JSON:'+(@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$null;app_version=$null;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress)"
+                    "$st=if($ok){'installed'}else{'failed'};'RESULT_JSON:'+(@{status=$st;installed=[bool]$ok;exit_code=[int]$ec;app_name=$n;app_version=$n;file_verified=[bool]$fv;log_tail=$lt}|ConvertTo-Json -Compress)"
                 ].join('');
             },
 
@@ -4574,7 +4591,7 @@ module.exports = function (parent) {
                         var cleanClixml = function (txt) {
                             return String(txt || '')
                                 .replace(/#<\s*CLIXML/gi, '')
-                                .replace(/<\/?(?:Objs|Obj|TN|T|ToString|Props|S|I32|B|Nil|LST|MS)[^>]*>/gi, '')
+                                .replace(/<\/?(?:Objs|Obj|TN|TNRef|T|ToString|Props|S|I32|I64|U32|B|DT|PR|AV|AI|PI|PC|SR|SD|Nil|LST|MS)[^>]*>/gi, '')
                                 .replace(/_x000[dDaA]_/g, '\n')
                                 .replace(/\n{3,}/g, '\n\n')
                                 .trim();
@@ -4592,6 +4609,9 @@ module.exports = function (parent) {
                                 log_tail: cleanedFail.slice(-600) || 'Враппер не вернул RESULT_JSON'
                             });
                         } else {
+                            if (parsed.log_tail && (parsed.log_tail.indexOf('<Obj') !== -1 || parsed.log_tail.indexOf('CLIXML') !== -1)) {
+                                parsed.log_tail = cleanClixml(parsed.log_tail);
+                            }
                             if (!parsed.installed) {
                                 var cleanedRaw = cleanClixml(rawOut)
                                     .replace(/powershell\.exe[^\r\n]*-EncodedCommand\s+[A-Za-z0-9+/=]+/gi, '')

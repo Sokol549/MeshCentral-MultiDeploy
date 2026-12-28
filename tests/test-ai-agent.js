@@ -1088,7 +1088,8 @@ async function runTests() {
         assert.strictEqual(ps1Val.valid, true, 'Script wrapper validation failed: ' + ps1Val.errors.join('; '));
         assert(ps1Val.cmdLength < 6000, 'Script wrapper command length must be < 6000, got ' + ps1Val.cmdLength);
         assert(ps1Wrapper.includes('powershell.exe'), 'ps1 wrapper must invoke powershell.exe');
-        assert(ps1Wrapper.includes('-ExecutionPolicy Bypass'), 'ps1 wrapper must use -ExecutionPolicy Bypass');
+        assert(ps1Wrapper.includes('-EP Bypass') || ps1Wrapper.includes('-ExecutionPolicy Bypass'), 'ps1 wrapper must use ExecutionPolicy Bypass');
+        assert(ps1Wrapper.includes('-OutputFormat Text') && ps1Wrapper.includes('$ProgressPreference=0'), 'ps1 wrapper must use -OutputFormat Text and silence progress');
         assert(ps1Wrapper.includes('cmd.exe'), 'wrapper must support cmd.exe for .bat/.cmd');
         assert(!ps1Wrapper.includes('saps $f -ArgumentList $a'), 'ps1/cmd must not fall through to generic Start-Process');
 
@@ -2025,7 +2026,56 @@ async function runTests() {
         assert(clixmlRes.log_tail.includes('Ошибка запуска') && !clixmlRes.log_tail.includes('<Objs') && !clixmlRes.log_tail.includes('_x000D_'), 'CLIXML tags must be stripped cleanly');
         console.log('✅ Windows PowerShell 5.1 compatibility, alias guard, template migration & CLIXML stripping verified');
 
-        console.log('\n🎉 ALL 34 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
+        // 35. Regression test: setAiMode('script') clears '/qn /norestart' and CLIXML in parsed.log_tail is cleaned
+        console.log('\n[Test 35] Testing setAiMode("script") arg cleanup & parsed.log_tail CLIXML cleanup...');
+        const origGetEl35 = global.document.getElementById;
+        const mockArgsEl35 = { value: '/qn /norestart', dataset: {}, placeholder: '' };
+        const mockPresetEl35 = { value: 'msi' };
+        global.document.getElementById = function (id) {
+            if (id === 'md-ai-run-args') return mockArgsEl35;
+            if (id === 'md-ai-preset') return mockPresetEl35;
+            return origGetEl35 ? origGetEl35(id) : null;
+        };
+        ui.setAiMode('script');
+        assert.strictEqual(mockArgsEl35.value, '', 'setAiMode("script") must clear default /qn /norestart');
+        ui.setAiMode('install');
+        assert.strictEqual(mockArgsEl35.value, '/qn /norestart', 'setAiMode("install") must restore preset args');
+        global.document.getElementById = origGetEl35;
+
+        const origMs35 = global.meshserver;
+        const listeners35 = [];
+        global.meshserver = {
+            socket: {
+                addEventListener: (ev, fn) => { if (ev === 'message') listeners35.push(fn); },
+                removeEventListener: (ev, fn) => { const idx = listeners35.indexOf(fn); if (idx !== -1) listeners35.splice(idx, 1); }
+            },
+            send: (msg) => {
+                setImmediate(() => {
+                    listeners35.slice().forEach(fn => fn({ data: JSON.stringify({ action: 'runcommands', responseid: msg.responseid, result: 'OK' }) }));
+                    const rJson = 'RESULT_JSON:' + JSON.stringify({
+                        status: 'installed',
+                        installed: true,
+                        exit_code: 0,
+                        app_name: null,
+                        app_version: null,
+                        file_verified: false,
+                        log_tail: '#< CLIXML\n<Objs><Obj S="information"><ToString>Done. Exclusions added.</ToString></Obj></Objs>'
+                    });
+                    listeners35.slice().forEach(fn => fn({ data: JSON.stringify({ action: 'msg', type: 'runcommands', responseid: msg.responseid, result: rJson }) }));
+                });
+            }
+        };
+        const res35 = await ui.runAiInstallWrapper({
+            mode: 'script',
+            fileName: 'custom_script.ps1',
+            destPath: 'C:\\Temp',
+            nodes: { 'n_35': { name: 'Kropotkin', os: 'Windows 10' } }
+        }, 'n_35', '');
+        global.meshserver = origMs35;
+        assert(res35.log_tail.includes('Done. Exclusions added.') && !res35.log_tail.includes('<Objs'), 'parsed.log_tail must strip CLIXML tags');
+        console.log('✅ setAiMode("script") arg cleanup & parsed.log_tail CLIXML cleanup verified');
+
+        console.log('\n🎉 ALL 35 TESTS PASSED SUCCESSFULLY (100% OFFLINE)! 🎉');
     } finally {
         await mockHttp.close();
         try {
