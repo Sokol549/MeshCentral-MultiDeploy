@@ -2368,7 +2368,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.3</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.4</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -4429,7 +4429,7 @@ module.exports = function (parent) {
                     "function _mdr($x){try{if(Test-Path $x){[IO.File]::ReadAllText($x,$u).TrimStart([char]0xFEFF)}else{''}}catch{''}};$ot=_mdr $so;$et=_mdr $se;rm $so,$se -Force -EA 0;",
                     "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){'RESULT_JSON:'+$matches[1];exit 0};",
                     "$ok=($ec -eq 0);",
-                    "if($ok -and $eo){if($eo -match '^/(.+)/([a-z]*)$'){if($ot -notmatch $matches[1]){$ok=$false}}elseif($ot.IndexOf($eo,[StringComparison]5) -lt 0){$ok=$false}};",
+                    "if($ok -and $eo){if($eo -match '^/(.+)/([a-z]*)$'){if($ot -notmatch $matches[1]){$ok=$false}}elseif($ot -notmatch [regex]::Escape($eo)){$ok=$false}};",
                     "if($ef){$fv=[bool](Test-Path -LiteralPath $ef);if(-not $fv){$ok=$false}};",
                     "$o=$ot.Trim();$e=$et.Trim();if($fs -eq '1' -and $e){$ok=$false};",
                     "$pt=@();if($o){$pt+=$o};if($e){$pt+=\"[STDERR] $e\"}elseif($pe){$pt+=$pe};$lt=$pt -join \"`n\";if($lt.Length -gt 1500){$lt=$lt.Substring($lt.Length-1500)}",
@@ -4738,7 +4738,17 @@ module.exports = function (parent) {
                             },
                             {
                                 role: 'user',
-                                content: JSON.stringify({
+                                content: JSON.stringify(isScriptMode ? {
+                                    mode: 'script',
+                                    targetNode: node.name,
+                                    fileName: job.fileName,
+                                    currentArgs: currentArgs,
+                                    expectedOutput: job.expectedOutput || null,
+                                    expectedFile: job.expectedFile || null,
+                                    failOnStderr: !!job.failOnStderr,
+                                    attempt: node.attempts,
+                                    result_json: wrapperResult
+                                } : {
                                     targetNode: node.name,
                                     fileName: job.fileName,
                                     currentArgs: currentArgs,

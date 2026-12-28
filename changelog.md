@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.4] - 2026-12-28
+### Fixed
+- **Надёжная проверка `expectedOutput` в `buildWindowsScriptWrapperScript`:**
+  - Заменено `.IndexOf($eo, [StringComparison]5)` на нативный PowerShell-матчинг `$ot -notmatch [regex]::Escape($eo)`, исключающий сбои привязки перегрузки `.IndexOf` в PowerShell 5.1.
+- **Контекст ИИ-наблюдателя для режима скриптов:**
+  - В `verifyAiInstallResult` при `mode === 'script'` в ИИ больше не передаются поля установщика (`expectedName`, `expectedVersion`, `upgradeMode`, `detectedSignature`), чтобы при разборе ошибок скрипта ИИ не предлагал проверять установку ПО.
+
 ## [3.0.3] - 2026-12-28
 ### Fixed
 - **Полное устранение CLIXML при выполнении `.ps1` в Windows PowerShell 5.1:**
