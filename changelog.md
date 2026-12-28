@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.5] - 2026-12-28
+### Fixed
+- **Исправлен `$p.ExitCode = $null` после `Start-Process -PassThru` + `WaitForExit` в Windows PowerShell 5.1:**
+  - В `buildWindowsScriptWrapperScript` добавлено немедленное кэширование дескриптора процесса (`$h=$p.Handle`) и проверка `$null -ne $p.ExitCode` после `WaitForExit`. Без чтения `.Handle` в .NET Framework быстрые дочерние процессы возвращали `$ec = $null`, из-за чего `($ec -eq 0)` давало `$false` (`status=failed`), а `[int]$null` приводился к `exit_code: 0` в JSON.
+
 ## [3.0.4] - 2026-12-28
 ### Fixed
 - **Надёжная проверка `expectedOutput` в `buildWindowsScriptWrapperScript`:**

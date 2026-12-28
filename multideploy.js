@@ -2368,7 +2368,7 @@ module.exports = function (parent) {
                 overlay.innerHTML = `
                     <div class="md-modal">
                         <div class="md-header">
-                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.4</span>)</h2>
+                            <h2>📤 Отправка файлов на компьютеры (MultiDeploy <span style="font-size: 12px; color: #38bdf8; font-weight: 500; background: #1e293b; padding: 2px 8px; border-radius: 10px; border: 1px solid #334155;">v3.0.5</span>)</h2>
                             <button class="md-close" onclick="window.MultiDeployPlugin.closeModal()">✕</button>
                         </div>
                         <div class="md-tabs">
@@ -4425,7 +4425,7 @@ module.exports = function (parent) {
                     "try{",
                     "$f='" + fullPath + "';$a='" + runArgs + "';$eo='" + expectedOutput + "';$ef='" + expectedFile + "';$fs='" + failOnStderr + "';$to=" + timeoutSec + ";",
                     "$g=\"$PID$(random)\";$so=\"$env:TEMP\\mdso_$g.log\";$se=\"$env:TEMP\\mdse_$g.log\";$pe=$p=$null;",
-                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$ic=\"[Console]::OutputEncoding=[Text.Encoding]::UTF8;`$ErrorActionPreference=1;`$ProgressPreference=0;try{& '$($f.Replace('''',''''''))' $a;if(`$LASTEXITCODE){exit `$LASTEXITCODE}}catch{[Console]::Error.WriteLine(`$_);if(`$LASTEXITCODE){exit `$LASTEXITCODE}else{exit 1}}\";$ex='powershell.exe';$al='-NoP -NonI -EP Bypass -Command \"'+$ic.Replace('\"','\\\"')+'\"'}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();$ec=$p.ExitCode}}}catch{$ec=-1;$pe=$_.Exception.Message};",
+                    "try{$fl=$f.ToLower();$ex=$f;$al=$a;if($fl.EndsWith('.ps1')){$ic=\"[Console]::OutputEncoding=[Text.Encoding]::UTF8;`$ErrorActionPreference=1;`$ProgressPreference=0;try{& '$($f.Replace('''',''''''))' $a;if(`$LASTEXITCODE){exit `$LASTEXITCODE}}catch{[Console]::Error.WriteLine(`$_);if(`$LASTEXITCODE){exit `$LASTEXITCODE}else{exit 1}}\";$ex='powershell.exe';$al='-NoP -NonI -EP Bypass -Command \"'+$ic.Replace('\"','\\\"')+'\"'}elseif($fl.EndsWith('.bat') -or $fl.EndsWith('.cmd')){$ex='cmd.exe';$al=if($a){\"/d /s /c `\"`\"$f`\" $a`\"\"}else{\"/d /s /c `\"`\"$f`\"`\"\"}};$sp=@{FilePath=$ex;RedirectStandardOutput=$so;RedirectStandardError=$se;PassThru=$true;WindowStyle='Hidden'};if($al){$sp.ArgumentList=$al};$p=saps @sp;if($p){$h=$p.Handle;if(-not $p.WaitForExit($to*1000)){try{$p.Kill()}catch{};$ec=124;$pe='Timeout'}else{$p.WaitForExit();if($null -ne $p.ExitCode){$ec=$p.ExitCode}}}}catch{$ec=-1;$pe=$_.Exception.Message};",
                     "function _mdr($x){try{if(Test-Path $x){[IO.File]::ReadAllText($x,$u).TrimStart([char]0xFEFF)}else{''}}catch{''}};$ot=_mdr $so;$et=_mdr $se;rm $so,$se -Force -EA 0;",
                     "if($ot -match '(?m)^RESULT_JSON:(\\{.*\\})\\s*$'){'RESULT_JSON:'+$matches[1];exit 0};",
                     "$ok=($ec -eq 0);",
